@@ -51,6 +51,8 @@ class Cookie extends OA\Parameter
         ?array $x = null,
         ?array $attachables = null,
         ?OA\Fan $fan = null,
+        ?string $summary = null,
+        string|OA\ParameterStyle|null $style = null,
     ) {
         parent::__construct(
             parameter: $parameter,
@@ -60,6 +62,7 @@ class Cookie extends OA\Parameter
             required: $required,
             deprecated: $deprecated,
             ref: $ref,
+            style: $style,
             explode: $explode,
             schema: $schema,
             example: $example,
@@ -69,6 +72,7 @@ class Cookie extends OA\Parameter
             x: $x,
             attachables: $attachables,
             fan: $fan,
+            summary: $summary,
         );
     }
 }

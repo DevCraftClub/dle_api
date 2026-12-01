@@ -59,7 +59,7 @@ class Parameter extends AbstractAttribute implements RefInterface
     /**
      * @param string|null                    $parameter       Deprecated since 6.12, removed in 8.0 - use `component` instead
      * @param string|null                    $name            The name of the parameter
-     * @param string|ParameterIn|null        $in              The location of the parameter (query, header, path, cookie)
+     * @param string|ParameterIn|null        $in              The location of the parameter (query, header, path, cookie, or querystring from OpenAPI 3.2 on)
      * @param string|null                    $description     A brief description of the parameter (CommonMark syntax)
      * @param bool|null                      $required        Whether the parameter is mandatory
      * @param bool|null                      $deprecated      Whether the parameter is deprecated
@@ -76,6 +76,7 @@ class Parameter extends AbstractAttribute implements RefInterface
      * @param array<string,mixed>|null       $x               Vendor extensions (x-* properties)
      * @param list<Attachable>|null          $attachables     Reusable custom attachable attributes
      * @param Fan|null                       $fan             Where this attribute goes when more than one attribute could hold it
+     * @param string|null                    $summary         A short summary of what `ref` points to, written only beside `ref` and from OpenAPI 3.1 on
      */
     public function __construct(
         public ?string $parameter = null,
@@ -97,6 +98,7 @@ class Parameter extends AbstractAttribute implements RefInterface
         ?array $x = null,
         ?array $attachables = null,
         ?Fan $fan = null,
+        public ?string $summary = null,
     ) {
         $this->component = $component;
         if ($component === null && $this->parameter !== null) {

@@ -13,6 +13,7 @@ use OpenApi\Specification;
 use OpenApi\Specification\ComponentIndex;
 use OpenApi\Specification\ComponentKey;
 use OpenApi\Specification\ComponentName;
+use OpenApi\Specification\LocatedHolders;
 use OpenApi\Utils\JsonPointer;
 use OpenApi\Utils\PipeInterface;
 use Psr\Log\LoggerAwareInterface;
@@ -24,7 +25,8 @@ use Psr\Log\LoggerAwareTrait;
  * A $ref that looks like a FQCN is looked up by its `ComponentKey`, in the bucket the ref points
  * into, and rewritten into the proper #/components/... path. A `Schema\Ref` adds its qualifiers
  * to the key. A ref that is neither a known class nor a pointer to an existing component is
- * reported, and so is one whose key names more than one component.
+ * reported, and so is one whose key names more than one component, once per place it is written.
+ * A ref to another document, such as a URL or a file, is left as it is.
  *
  * @implements PipeInterface<Specification>
  */
@@ -34,10 +36,8 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
     public function __invoke(mixed $payload): mixed
     {
-        foreach ($payload->schemas as $schema) {
-            if ($schema->getClassReflector() === null) {
-                continue;
-            }
+        $classSchemas = array_filter($payload->schemas, static fn (OA\Schema $schema): bool => $schema->getClassReflector() instanceof \ReflectionClass);
+        foreach ($classSchemas as $schema) {
             $this->mergeAllOf($schema);
         }
 
@@ -49,10 +49,7 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
         // deduplicate once every ref carries its final value: a FQCN and the component
         // pointer added by Augmenter\Inheritance name the same schema but differ as strings
-        foreach ($payload->schemas as $schema) {
-            if ($schema->getClassReflector() === null) {
-                continue;
-            }
+        foreach ($classSchemas as $schema) {
             $this->dedupAllOfRefs($schema);
         }
 
@@ -76,11 +73,10 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
     protected function resolveFQCNRefs(Specification $specification, ComponentIndex $index): void
     {
-        $unresolved = [];
-        $dangling = [];
-        $ambiguous = [];
+        /** @var list<array{AttributeInterface, string, string}> $reports the attribute the ref is written on, and the message before and after its location */
+        $reports = [];
 
-        $specification->getWalker()->eachRef(function (RefInterface $attribute) use ($index, &$unresolved, &$dangling, &$ambiguous): void {
+        $specification->getWalker()->eachRef(function (RefInterface $attribute, AttributeInterface $writtenOn) use ($index, &$reports): void {
             $ref = $attribute->getRefValue();
             if (!is_string($ref)) {
                 return;
@@ -88,48 +84,58 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
             if (str_starts_with($ref, '#/')) {
                 if ($this->isDangling($ref, $index)) {
-                    $dangling[$ref] = true;
+                    $reports[] = [$writtenOn, "Reference \"{$ref}\" points to no component", ''];
                 }
 
                 return;
             }
 
-            $key = $attribute->getRefKey() ?? new ComponentKey($ref);
+            $key = $attribute->getRefKey();
+            if (!$key instanceof ComponentKey) {
+                return;
+            }
+
             $bucket = $this->bucketFor($attribute);
 
             $pointer = $this->pointerForKey($key, $bucket, $index);
             if ($pointer !== null) {
                 $attribute->setRef($pointer);
-            } elseif (count($index->findAllByKey($key, $bucket)) > 1) {
-                $ambiguous[(string) $key] = [$key, $bucket];
-            } else {
-                $unresolved[(string) $key] = true;
+
+                return;
             }
+
+            $matches = $index->findAllByKey($key, $bucket);
+            if (count($matches) > 1) {
+                $names = array_map(static fn (AttributeInterface $component): string => ComponentName::of($component) ?? '(unnamed)', $matches);
+                $reports[] = [$writtenOn, "Reference \"{$key}\" is ambiguous, it names several {$bucket} (" . implode(', ', $names) . ')', '; reference one by name'];
+
+                return;
+            }
+
+            $named = $this->pointerFor((string) $key, $index);
+            $reports[] = [$writtenOn, "Reference \"{$key}\" matches no component", $named !== null ? "; a component of that name exists, use \"{$named}\"" : ''];
         });
 
-        foreach ($ambiguous as [$key, $bucket]) {
-            $names = array_map(
-                fn (AttributeInterface $component): string => ComponentName::of($component) ?? '(unnamed)',
-                $index->findAllByKey($key, $bucket),
-            );
-            $this->logger?->error("Reference \"{$key}\" is ambiguous, it names several {$bucket} (" . implode(', ', $names) . '); reference one by name');
+        if ($reports === []) {
+            return;
         }
 
-        foreach (array_keys($unresolved) as $ref) {
-            $pointer = $this->pointerFor((string) $ref, $index);
-            $this->logger?->error($pointer !== null
-                ? "Reference \"{$ref}\" matches no component; a component of that name exists, use \"{$pointer}\""
-                : "Reference \"{$ref}\" matches no component");
+        $holders = new LocatedHolders($specification);
+        $messages = [];
+        foreach ($reports as [$writtenOn, $head, $tail]) {
+            $messages[$head . $holders->location($writtenOn) . $tail] = true;
         }
 
-        foreach (array_keys($dangling) as $ref) {
-            $this->logger?->error("Reference \"{$ref}\" points to no component");
+        foreach (array_keys($messages) as $message) {
+            $this->logger?->error($message);
         }
     }
 
     /**
-     * A pointer into a component bucket whose component does not exist. Pointers anywhere else are not checked,
-     * and neither are security schemes: the walker makes a pointer for each scheme a requirement names.
+     * A pointer into a component bucket whose component does not exist.
+     *
+     * Pointers anywhere else are not checked, and neither are security schemes: the walker makes a
+     * pointer for each scheme a requirement names.
      */
     protected function isDangling(string $ref, ComponentIndex $index): bool
     {
@@ -143,7 +149,9 @@ class Refs implements PipeInterface, LoggerAwareInterface
     }
 
     /**
-     * The bucket a ref on this attribute points into. A media type shortcut's ref is its schema's.
+     * The bucket a ref on this attribute points into.
+     *
+     * A media type shortcut's ref is its schema's.
      */
     protected function bucketFor(AttributeInterface $attribute): string
     {
@@ -155,6 +163,7 @@ class Refs implements PipeInterface, LoggerAwareInterface
             $attribute instanceof OA\Link => 'links',
             $attribute instanceof OA\Example => 'examples',
             $attribute instanceof OA\PathItem => 'pathItems',
+            $attribute instanceof OA\Callback => 'callbacks',
             $attribute instanceof OA\Security\Scheme => 'securitySchemes',
             default => 'schemas',
         };
@@ -225,7 +234,7 @@ class Refs implements PipeInterface, LoggerAwareInterface
             }
         });
 
-        $specification->getWalker()->eachRef(function (RefInterface $attribute) use (&$candidates): void {
+        $specification->getWalker()->eachRef(static function (RefInterface $attribute) use ($candidates): void {
             preg_match('/#\/components\/schemas\/([^\/]+)\/(properties\/.+)/', (string) $attribute->getRefValue(), $matches);
 
             if (count($matches) !== 3) {
@@ -244,12 +253,13 @@ class Refs implements PipeInterface, LoggerAwareInterface
     }
 
     /**
-     * When allOf refs were added but the schema also has own properties, wrap them
-     * in a dedicated allOf entry so the final output is a pure allOf composition.
+     * Wraps a schema's own properties in an `allOf` entry of their own, where it has `allOf` refs.
+     *
+     * The output is then a pure `allOf` composition.
      */
     protected function mergeAllOf(OA\Schema $schema): void
     {
-        if ($schema->allOf === null || $schema->properties === null || $schema->properties === []) {
+        if ($schema->allOf === null || !$schema->properties) {
             return;
         }
 
@@ -259,7 +269,7 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
     protected function dedupAllOfRefs(OA\Schema $schema): void
     {
-        if ($schema->allOf === null || $schema->allOf === []) {
+        if (!$schema->allOf) {
             return;
         }
 
