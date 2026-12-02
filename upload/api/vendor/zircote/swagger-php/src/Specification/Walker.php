@@ -17,6 +17,13 @@ use OpenApi\Utils\JsonPointer;
  */
 class Walker
 {
+    /**
+     * The visits `deferredVisit()` registered for the next `visitDeferred()`, in registration order.
+     *
+     * @var list<array{list<class-string<AttributeInterface>>, callable}>
+     */
+    protected array $deferred = [];
+
     public function __construct(
         protected readonly Specification $specification,
     ) {
@@ -33,9 +40,10 @@ class Walker
     }
 
     /**
-     * Walk every attribute whose schema can be inferred from its reflector's PHP type: each
-     * property in a schema's `properties`, with that schema, and each parameter and request body.
-     * These are the attributes `Augmenter\Types` types.
+     * Walk every attribute whose schema can be inferred from its reflector's PHP type.
+     *
+     * That is each property in a schema's `properties`, with that schema, and each parameter and
+     * request body: the attributes `Augmenter\Types` types.
      *
      * Whether the reflector carries a type, and whether the attribute's schema leaves room for
      * one, is the visitor's to decide.
@@ -59,28 +67,30 @@ class Walker
     /**
      * Walk every attribute in the specification that has a ref.
      *
-     * @param callable(RefInterface): void $visitor
+     * The visitor also gets the attribute the ref is written on. That is the ref itself, except for
+     * the refs made here from a discriminator's mapping or a security requirement, which belong to
+     * no attribute in the specification: for those it is the schema or the requirement.
+     *
+     * @param callable(RefInterface, AttributeInterface): void $visitor
      */
     public function eachRef(callable $visitor): void
     {
         $this->visit(AttributeInterface::class, function (AttributeInterface $attribute) use ($visitor): void {
             if ($attribute instanceof RefInterface && $attribute->getRefValue() !== null) {
-                $visitor($attribute);
+                $visitor($attribute, $attribute);
             }
 
             // special case
-            if ($attribute instanceof OA\Schema) {
-                if ($attribute->discriminator instanceof OA\Discriminator && $attribute->discriminator->mapping !== null) {
-                    foreach ($attribute->discriminator->mapping as $ref) {
-                        $visitor(new OA\Schema(ref: $ref));
-                    }
+            if ($attribute instanceof OA\Schema && $attribute->discriminator instanceof OA\Discriminator) {
+                foreach ($attribute->discriminator->mapping ?? [] as $ref) {
+                    $visitor(new OA\Schema(ref: $ref), $attribute);
                 }
             }
 
             // special case
             if ($attribute instanceof OA\Security\Requirement) {
                 foreach (array_keys($attribute->toArray()) as $schemeName) {
-                    $visitor(new OA\Security\Scheme(ref: JsonPointer::ref('components', 'securitySchemes', $schemeName)));
+                    $visitor(new OA\Security\Scheme(ref: JsonPointer::ref('components', 'securitySchemes', $schemeName)), $attribute);
                 }
             }
         });
@@ -106,6 +116,51 @@ class Walker
         foreach (get_object_vars($this->specification) as $buckets) {
             $this->walk($visitee, $visitor, $buckets instanceof AttributeInterface ? [$buckets] : (array) $buckets, $seen);
         }
+    }
+
+    /**
+     * Registers a visit like `visit()`, run by the next `visitDeferred()` rather than now.
+     *
+     * Nothing is visited before then, so what the visitor collects is ready once
+     * `visitDeferred()` returns, not when this does.
+     *
+     * @template T of AttributeInterface
+     *
+     * @param class-string<T>|list<class-string<T>> $visitee
+     * @param callable(T): void                     $visitor
+     */
+    public function deferredVisit(string|array $visitee, callable $visitor): void
+    {
+        $this->deferred[] = [(array) $visitee, $visitor];
+    }
+
+    /**
+     * Runs every visit `deferredVisit()` registered, in one walk of the specification.
+     *
+     * Each attribute goes to every visit whose classes it matches, in registration order, so a
+     * visitor sees the same attributes in the same order as its own `visit()` would. The visits
+     * share the walk, so a visitor must not change the specification. What ran is dropped, so a
+     * second call runs only what was registered since.
+     */
+    public function visitDeferred(): void
+    {
+        $deferred = $this->deferred;
+        $this->deferred = [];
+
+        if ($deferred === []) {
+            return;
+        }
+
+        $this->visit(AttributeInterface::class, static function (AttributeInterface $attribute) use ($deferred): void {
+            foreach ($deferred as [$visitee, $visitor]) {
+                foreach ($visitee as $class) {
+                    if ($attribute instanceof $class) {
+                        $visitor($attribute);
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     /**

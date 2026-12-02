@@ -78,6 +78,11 @@ class TypeInfoTypeResolver extends AbstractTypeResolver
      */
     protected function applyToAnnotation(OA\Schema $schema, SchemaType $schemaType, Analysis $analysis, string $sourceClass = OA\Schema::class): void
     {
+        // a collection class without an annotation is described as the collection it is
+        if ($schemaType->isRef() && $schemaType->unmatched instanceof SchemaType && !$analysis->getAnnotationForSource($schemaType->type, $sourceClass) instanceof OA\AbstractAnnotation) {
+            $schemaType = $schemaType->unmatched;
+        }
+
         // a class is referenced only when there is no explicit enum it would replace
         if ($schemaType->type !== null && (!$schemaType->isRef() || Undefined::isDefault($schema->enum))) {
             /** @var non-empty-array<string>|string $type every SchemaType array type is built non-empty */
@@ -95,6 +100,10 @@ class TypeInfoTypeResolver extends AbstractTypeResolver
 
         if ($schemaType->maximum !== null && Undefined::isDefault($schema->maximum)) {
             $schema->maximum = $schemaType->maximum;
+        }
+
+        if ($schemaType->minLength !== null && Undefined::isDefault($schema->minLength)) {
+            $schema->minLength = $schemaType->minLength;
         }
 
         if ($schemaType->not !== null && Undefined::isDefault($schema->not)) {
@@ -147,32 +156,21 @@ class TypeInfoTypeResolver extends AbstractTypeResolver
             $schema->type = Undefined::UNDEFINED;
             // a member typed with a class that is no component matches anything, and so does the union
             foreach ($schemaType->oneOf as $childType) {
-                if ($childType->isRef() && is_string($childType->type) && !$analysis->getAnnotationForSource($childType->type, $sourceClass) instanceof OA\AbstractAnnotation) {
+                if ($childType->isRef() && !$childType->unmatched instanceof SchemaType && !$analysis->getAnnotationForSource($childType->type, $sourceClass) instanceof OA\AbstractAnnotation) {
                     return;
                 }
             }
-            $schema->oneOf = [];
-            foreach ($schemaType->oneOf as $childType) {
-                $childSchema = new OA\Schema(['_context' => new Context(['generated' => true], $schema->_context)]);
-                $this->applyToAnnotation($childSchema, $childType, $analysis, $sourceClass);
-                $this->type2ref($childSchema, $analysis, $sourceClass);
-                $this->handlePostAugment($childSchema);
-                $analysis->addAnnotation($childSchema, $childSchema->_context);
-                $schema->oneOf[] = $childSchema;
-            }
+            $schema->oneOf = $this->compositionSchemas($schema, $schemaType->oneOf, $analysis, $sourceClass);
         }
 
         if ($schemaType->allOf !== null) {
             $schema->type = Undefined::UNDEFINED;
-            $schema->allOf = [];
-            foreach ($schemaType->allOf as $childType) {
-                $childSchema = new OA\Schema(['_context' => new Context(['generated' => true], $schema->_context)]);
-                $this->applyToAnnotation($childSchema, $childType, $analysis, $sourceClass);
-                $this->type2ref($childSchema, $analysis, $sourceClass);
-                $this->handlePostAugment($childSchema);
-                $analysis->addAnnotation($childSchema, $childSchema->_context);
-                $schema->allOf[] = $childSchema;
-            }
+            $schema->allOf = $this->compositionSchemas($schema, $schemaType->allOf, $analysis, $sourceClass);
+        }
+
+        if ($schemaType->anyOf !== null) {
+            $schema->type = Undefined::UNDEFINED;
+            $schema->anyOf = $this->compositionSchemas($schema, $schemaType->anyOf, $analysis, $sourceClass);
         }
 
         if ($schemaType->properties !== null) {
@@ -195,5 +193,28 @@ class TypeInfoTypeResolver extends AbstractTypeResolver
                 $schema->required = $schemaType->required;
             }
         }
+    }
+
+    /**
+     * A generated schema for each member of a composition, nested in `$schema`.
+     *
+     * @param list<SchemaType>                    $types
+     * @param class-string<OA\AbstractAnnotation> $sourceClass
+     *
+     * @return list<OA\Schema>
+     */
+    protected function compositionSchemas(OA\Schema $schema, array $types, Analysis $analysis, string $sourceClass): array
+    {
+        $schemas = [];
+        foreach ($types as $childType) {
+            $childSchema = new OA\Schema(['_context' => new Context(['generated' => true], $schema->_context)]);
+            $this->applyToAnnotation($childSchema, $childType, $analysis, $sourceClass);
+            $this->type2ref($childSchema, $analysis, $sourceClass);
+            $this->handlePostAugment($childSchema);
+            $analysis->addAnnotation($childSchema, $childSchema->_context);
+            $schemas[] = $childSchema;
+        }
+
+        return $schemas;
     }
 }

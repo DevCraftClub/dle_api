@@ -88,6 +88,17 @@ class Builder
     /** Whether a plugin configured the builder; classic mode does not use what plugins add. */
     protected bool $hasPlugins = false;
 
+    /** Whether a document was given; classic mode does not read documents. */
+    protected bool $hasDocuments = false;
+
+    /**
+     * The class of each plugin that configured the builder, as `PluginDiscovery::classKey()` gives
+     * it, and whether discovery added it.
+     *
+     * @var array<string, bool>
+     */
+    protected array $pluginClasses = [];
+
     /**
      * @param LoggerInterface|null $logger receives every message of a build; silent when not given
      */
@@ -312,6 +323,34 @@ class Builder
     }
 
     /**
+     * Add a hand-written OpenAPI 3.1 document to what the sources describe.
+     *
+     * Takes a JSON or YAML file, by its extension, or a document already decoded into an array.
+     * The `Parser` reads it during the build, and what it holds is added after assembly, where
+     * `withSpecification()` adds attributes: a `$ref` in either one resolves against the other.
+     *
+     * Where the attributes and the document describe the same thing, the attributes win. The
+     * document's `info`, `servers`, `security` and `externalDocs` are used only where the
+     * attributes have none. A path, operation, component or tag in both goes to the mergers with
+     * the attribute last, so the default mergers keep the attribute's, with a warning.
+     *
+     * Only OpenAPI 3.1 documents are read. One of another version is read as 3.1, with a warning.
+     * Documents accumulate: each one is added, in registration order. Classic mode assembles no
+     * `Specification`, so documents are not read there, with a warning.
+     *
+     * @param string|array<string, mixed> $document
+     */
+    public function withDocument(string|array $document): static
+    {
+        $this->hasDocuments = true;
+
+        return $this->withSpecification(function (Specification $specification) use ($document): void {
+            $parser = new Parser($this->getLogger());
+            $this->addDocument($specification, is_string($document) ? $parser->parseFile($document) : $parser->parse($document));
+        });
+    }
+
+    /**
      * Let plugins configure the builder, in the order given.
      *
      * Each entry is a plugin class, a plugin class mapped to its settings, or a plugin instance.
@@ -359,12 +398,71 @@ class Builder
                 continue;
             }
 
+            if ($this->pluginClasses[Builder\PluginDiscovery::classKey($plugin::class)] ?? false) {
+                $this->getLogger()->warning(sprintf('Plugin "%s" was added by discovery already, skipped; list it before withDiscoveredPlugins() to give it settings or a position', $plugin::class));
+
+                continue;
+            }
+
             if ($plugin instanceof LoggerAwareInterface) {
                 $plugin->setLogger($this->getLogger());
             }
 
             $plugin->configure($hooks, $config);
             $this->hasPlugins = true;
+            $this->pluginClasses[Builder\PluginDiscovery::classKey($plugin::class)] ??= false;
+        }
+
+        return $this;
+    }
+
+    /**
+     * Let the plugins installed packages declare configure the builder.
+     *
+     * A package declares its plugins in its `composer.json`, as a list of class names:
+     *
+     * ```json
+     * "extra": { "swagger-php": { "plugins": ["Vendor\\Package\\OpenApiPlugin"] } }
+     * ```
+     *
+     * Each one runs without settings, after the packages it requires and otherwise by package
+     * name, and is logged as discovered. A plugin that configured the builder already, through an
+     * earlier `withPlugins()`, is left out, so listing a plugin first gives it settings and a
+     * position. One named in `$exclude` is left out too. Class names compare as PHP compares them,
+     * ignoring case and a leading backslash.
+     *
+     * Packages installed for development count as well.
+     *
+     * Nothing is discovered unless this is called: installing a package does not change a
+     * document by itself.
+     *
+     * @param list<string> $exclude   plugin classes to leave out
+     * @param string|null  $vendorDir the Composer vendor directory to read; the one swagger-php was loaded from when not given
+     */
+    public function withDiscoveredPlugins(array $exclude = [], ?string $vendorDir = null): static
+    {
+        $excluded = array_map(Builder\PluginDiscovery::classKey(...), $exclude);
+
+        foreach ((new Builder\PluginDiscovery($this->getLogger()))->plugins($vendorDir) as $class => $package) {
+            $key = Builder\PluginDiscovery::classKey($class);
+            if (in_array($key, $excluded, true) || isset($this->pluginClasses[$key])) {
+                continue;
+            }
+
+            $this->getLogger()->info(sprintf('Plugin "%s" discovered in package "%s"', $class, $package));
+
+            try {
+                $plugin = $this->createPlugin($class);
+            } catch (OpenApiException $openApiException) {
+                $this->getLogger()->error(sprintf('%s, declared by package "%s", skipped', $openApiException->getMessage(), $package));
+
+                continue;
+            }
+
+            $this->withPlugins([$plugin]);
+            if (isset($this->pluginClasses[$key])) {
+                $this->pluginClasses[$key] = true;
+            }
         }
 
         return $this;
@@ -430,9 +528,10 @@ class Builder
     }
 
     /**
-     * Hands the builder's services to each member of a list that implements the matching aware
-     * interface, built-in or added through `withAugmenters()`, `withResolver()` or
-     * `withMergers()`.
+     * Hands the builder's services to each member of a list that implements the matching aware interface.
+     *
+     * That covers the built-in members and those added through `withAugmenters()`,
+     * `withResolver()` or `withMergers()`.
      *
      * @template T
      *
@@ -457,8 +556,9 @@ class Builder
     }
 
     /**
-     * The type resolver handed to each augmenter, resolver and merger implementing
-     * `TypeResolverAwareInterface`: the one set with `setTypeResolver()`, or a default.
+     * The type resolver set with `setTypeResolver()`, or a default.
+     *
+     * It is handed to each augmenter, resolver and merger implementing `TypeResolverAwareInterface`.
      */
     protected function getTypeResolver(): Type\TypeResolver
     {
@@ -468,7 +568,9 @@ class Builder
     }
 
     /**
-     * The logger every part of a build reports to; each build's result takes what it collected since the last.
+     * The logger every part of a build reports to.
+     *
+     * Each build's result takes what it collected since the last.
      */
     protected function getLogger(): CollectingLogger
     {
@@ -482,15 +584,11 @@ class Builder
             $this->getLogger()->warning('Plugins configure the spec pipeline and are not used in classic mode, ignored');
         }
 
-        $generator = new Generator($this->getLogger());
-
-        if ($this->version !== null) {
-            $generator->setVersion($this->version);
+        if ($this->hasDocuments) {
+            $this->getLogger()->warning('Documents are added to the spec pipeline and are not read in classic mode, ignored');
         }
 
-        if ($this->generatorHook !== null) {
-            $generator = ($this->generatorHook)($generator) ?? $generator;
-        }
+        $generator = $this->createGenerator(hybrid: false);
 
         $sourceScanner = new SourceScanner($this->getLogger());
         $files = $sourceScanner->scan($this->sources);
@@ -498,6 +596,30 @@ class Builder
         $openApi = $generator->generate($files);
 
         return Result::fromClassic($files, $openApi, $this->getLogger()->drain());
+    }
+
+    /**
+     * The generator a classic build runs, or the one a hybrid build reads classic annotations with.
+     *
+     * A hybrid build runs no processors: the augmenters do that work after the bridge.
+     */
+    protected function createGenerator(bool $hybrid): Generator
+    {
+        $generator = new Generator($this->getLogger());
+
+        if ($this->version !== null) {
+            $generator->setVersion($this->version);
+        }
+
+        if ($hybrid) {
+            $generator->setProcessorPipeline(new Utils\Pipeline([]));
+        }
+
+        if ($this->generatorHook !== null) {
+            $generator = ($this->generatorHook)($generator) ?? $generator;
+        }
+
+        return $generator;
     }
 
     /**
@@ -517,12 +639,12 @@ class Builder
         $sourceScanner = new SourceScanner($this->getLogger());
         $sourceScanner->scan($this->sources);
 
-        $tokenScanner = $attributeFactory->getTokenScanner();
+        $sourceInspector = $attributeFactory->getSourceInspector();
 
         foreach ($sourceScanner->getFiles() as $file) {
-            foreach (array_keys($tokenScanner->scanFile($file)) as $class) {
-                [$rc, $reason] = ClassReflector::tryReflect($class);
-                if (!$rc instanceof \ReflectionClass) {
+            foreach ($sourceInspector->classesIn($file) as $class) {
+                [$reflector, $reason] = ClassReflector::tryReflect($class);
+                if (!$reflector instanceof \ReflectionClass) {
                     $this->getLogger()->error($reason === null
                         ? "Class \"{$class}\" not found, skipped"
                         : "Class \"{$class}\" cannot be loaded, skipped: {$reason}");
@@ -530,7 +652,7 @@ class Builder
                     continue;
                 }
 
-                $this->collectSafely($assembler, $rc);
+                $this->collectSafely($assembler, $reflector);
             }
         }
 
@@ -594,6 +716,25 @@ class Builder
     }
 
     /**
+     * Add a parsed document to the assembled specification, the attributes winning.
+     *
+     * The document's root fields fill only what the attributes left unset. Its lists go first,
+     * so a merger that keeps the later of two entries keeps the attribute's.
+     */
+    protected function addDocument(Specification $specification, Specification $document): void
+    {
+        $specification->openapi->security ??= $document->openapi->security;
+        $specification->openapi->x = [...$document->openapi->x ?? [], ...$specification->openapi->x ?? []] ?: null;
+        $specification->info ??= $document->info;
+        $specification->servers = $specification->servers ?: $document->servers;
+        $specification->externalDocs = $specification->externalDocs ?: $document->externalDocs;
+
+        foreach (['tags', 'pathItems', 'operations', 'schemas', 'responses', 'parameters', 'requestBodies', 'headers', 'securitySchemes', 'links', 'examples', 'mediaTypes', 'callbacks', 'attachables'] as $list) {
+            $specification->{$list} = [...$document->{$list}, ...$specification->{$list}];
+        }
+    }
+
+    /**
      * @param \ReflectionClass<object> $reflector
      */
     protected function collectSafely(Assembler $assembler, \ReflectionClass $reflector): void
@@ -607,17 +748,7 @@ class Builder
 
     protected function doHybridAssemble(Specification $specification): void
     {
-        $generator = new Generator($this->getLogger());
-
-        if ($this->version !== null) {
-            $generator->setVersion($this->version);
-        }
-
-        $generator->setProcessorPipeline(new Utils\Pipeline([]));
-
-        if ($this->generatorHook !== null) {
-            $generator = ($this->generatorHook)($generator) ?? $generator;
-        }
+        $generator = $this->createGenerator(hybrid: true);
 
         $analysis = new Analysis([], new Context([
             'version' => $generator->getVersion(),
@@ -677,6 +808,7 @@ class Builder
             new Augmenter\Inheritance(),
             new Augmenter\OperationTags(),
             new Augmenter\ImpliedSchemas(),
+            new Augmenter\ComponentKeys(),
             new Augmenter\Names(),
             new Augmenter\Enums(),
             new Augmenter\Shortcuts(),
