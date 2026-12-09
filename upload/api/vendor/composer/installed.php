@@ -3,7 +3,7 @@
         'name' => 'devcraftclub/dle-api',
         'pretty_version' => 'dev-master',
         'version' => 'dev-master',
-        'reference' => '7f71e5292b057405e99740f0298c8a06667eeefa',
+        'reference' => 'd7075222bb929a8e79e9abbc7b3600dd30935453',
         'type' => 'library',
         'install_path' => __DIR__ . '/../../',
         'aliases' => array(),
@@ -22,7 +22,7 @@
         'devcraftclub/dle-api' => array(
             'pretty_version' => 'dev-master',
             'version' => 'dev-master',
-            'reference' => '7f71e5292b057405e99740f0298c8a06667eeefa',
+            'reference' => 'd7075222bb929a8e79e9abbc7b3600dd30935453',
             'type' => 'library',
             'install_path' => __DIR__ . '/../../',
             'aliases' => array(),
