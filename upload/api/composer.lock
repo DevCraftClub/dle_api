@@ -2674,16 +2674,16 @@
         },
         {
             "name": "zircote/swagger-php",
-            "version": "7.15.0",
+            "version": "7.16.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/zircote/swagger-php.git",
-                "reference": "5b992ac2d50e32bb103b8e695b45d4fac67c020c"
+                "reference": "2534dcb00edfae0dbcc73292f23e7a942b971d39"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/zircote/swagger-php/zipball/5b992ac2d50e32bb103b8e695b45d4fac67c020c",
-                "reference": "5b992ac2d50e32bb103b8e695b45d4fac67c020c",
+                "url": "https://api.github.com/repos/zircote/swagger-php/zipball/2534dcb00edfae0dbcc73292f23e7a942b971d39",
+                "reference": "2534dcb00edfae0dbcc73292f23e7a942b971d39",
                 "shasum": ""
             },
             "require": {
@@ -2703,11 +2703,11 @@
             },
             "require-dev": {
                 "doctrine/annotations": "^2.0",
-                "friendsofphp/php-cs-fixer": "3.95.32",
+                "friendsofphp/php-cs-fixer": "3.95.33",
                 "phpbench/phpbench": "^1.7",
-                "phpstan/phpstan": "2.3.7",
+                "phpstan/phpstan": "2.4.0",
                 "phpunit/phpunit": "^11.5 || >=12.5.22",
-                "rector/rector": "2.9.2"
+                "rector/rector": "2.9.7"
             },
             "bin": [
                 "bin/openapi"
@@ -2754,7 +2754,7 @@
             ],
             "support": {
                 "issues": "https://github.com/zircote/swagger-php/issues",
-                "source": "https://github.com/zircote/swagger-php/tree/7.15.0"
+                "source": "https://github.com/zircote/swagger-php/tree/7.16.0"
             },
             "funding": [
                 {
@@ -2762,7 +2762,7 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-12-07T02:19:49+00:00"
+            "time": "2026-12-22T19:58:06+00:00"
         }
     ],
     "packages-dev": [
