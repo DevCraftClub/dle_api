@@ -48,7 +48,7 @@
         "nikic/php-parser": "^5.0",
         "phpstan/phpdoc-parser": "^2.0",
         "psr/log": "^1.1 || ^2.0 || ^3.0",
-        "radebatz/type-info-extras": "^1.0.11",
+        "radebatz/type-info-extras": "^1.1",
         "symfony/console": "^5.4 || ^6.4 || ^7.0 || ^8.0",
         "symfony/deprecation-contracts": "^2 || ^3",
         "symfony/finder": "^5.4 || ^6.4 || ^7.0 || ^8.0",
@@ -74,11 +74,11 @@
     },
     "require-dev": {
         "doctrine/annotations": "^2.0",
-        "friendsofphp/php-cs-fixer": "3.95.32",
+        "friendsofphp/php-cs-fixer": "3.95.33",
         "phpbench/phpbench": "^1.7",
-        "phpstan/phpstan": "2.3.7",
+        "phpstan/phpstan": "2.4.1",
         "phpunit/phpunit": "^11.5 || >=12.5.22",
-        "rector/rector": "2.8.5"
+        "rector/rector": "2.9.7"
     },
     "conflict": {
         "symfony/console": "<5.4.35",
@@ -91,6 +91,7 @@
         "test": "Run the unit tests",
         "bench": "Run the benchmarks (phpbench)",
         "bench:phases": "Show where a build spends its time, by phase",
+        "bench:compare": "Compare the benchmarks with a tag, branch or commit, by default the latest tag",
         "analyse": "Run static analysis (phpstan)",
         "redocly": "Validate generated specs with Redocly",
         "docs:check": "Verify documentation accuracy against the codebase",
@@ -100,7 +101,7 @@
     },
     "scripts": {
         "cs": "export XDEBUG_MODE=off && php-cs-fixer fix --allow-risky=yes",
-        "rector": "rector process src tests docs/examples",
+        "rector": "rector process",
         "lint": [
             "@cs --dry-run",
             "@rector --dry-run"
@@ -111,6 +112,10 @@
         ],
         "bench": "export XDEBUG_MODE=off && phpbench run --report=aggregate",
         "bench:phases": "export XDEBUG_MODE=off && php tests/Benchmarks/phases.php",
+        "bench:compare": [
+            "Composer\\Config::disableProcessTimeout",
+            "export XDEBUG_MODE=off && tests/Benchmarks/compare-with.sh"
+        ],
         "analyse": [
             "export XDEBUG_MODE=off && phpstan clear-result-cache -q && phpstan analyse --memory-limit=3G",
             "export XDEBUG_MODE=off && phpstan analyse -c phpstan-level5.neon.dist --memory-limit=3G"

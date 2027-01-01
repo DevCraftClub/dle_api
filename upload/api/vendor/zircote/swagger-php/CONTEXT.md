@@ -111,16 +111,20 @@ _Avoid_: top-level (ambiguous with source-code position)
 A spec attribute whose schema can be inferred from its reflector's PHP type: a property in a schema's `properties`, a parameter or a request body. `Types` fills them, and `ImpliedSchemas` reads the same ones.
 _Avoid_: typed member (a member is the PHP property, method or constant a reflector points at)
 
+**Type expression**:
+A type written as a docblock writes it, such as `list<Tag>|null`, given in code to a property or schema that has no member to read its type from. Its names resolve in the class of the attribute's reflector. `Types` types a schema given one wherever it sits.
+_Avoid_: docblock type (it often comes from no docblock), PHP type (it is phpDoc syntax)
+
 **Mode**:
 Which pipeline a run uses: `classic`, `hybrid` or `spec`.
 _Avoid_: driver, backend
 
 **Plugin**:
-A library's wiring of its translators, resolvers, augmenters, mergers or contributions into a Builder, so a project or an integration only names it. Configured through the hooks, with an optional array of settings.
+A library's wiring of what it adds to a Builder, such as translators or augmenters, so a project or an integration only names it. Configured through the hooks, with an optional array of settings.
 _Avoid_: extension (the extension points are the parts a plugin wires up), bundle, module
 
 **Hooks**:
-The Builder's `with*()` hooks as a plugin sees them: the resolver, augmenters, mergers, attribute factory and contributions, without the services (component namer, type resolver, compiler, version) that stay with whoever runs the build.
+The Builder's `addSource()` and `with*()` hooks as a plugin sees them: what the builder holds, such as the sources or the augmenters, without the services, the component namer for one, that stay with whoever runs the build. Each one adds to what is there, so plugins build on one another.
 _Avoid_: builder (a plugin never holds the Builder itself)
 
 ## Relationships

@@ -647,7 +647,7 @@ class Finder implements \IteratorAggregate, \Countable
                 $resolvedDirs[] = [$this->normalizeDir($dir)];
             } elseif ($glob = glob($dir, (\defined('GLOB_BRACE') ? \GLOB_BRACE : 0) | \GLOB_ONLYDIR | \GLOB_NOSORT)) {
                 sort($glob);
-                $resolvedDirs[] = array_map($this->normalizeDir(...), $glob);
+                $resolvedDirs[] = \array_map($this->normalizeDir(...), $glob);
             } else {
                 throw new DirectoryNotFoundException(\sprintf('The "%s" directory does not exist.', $dir));
             }
@@ -760,23 +760,28 @@ class Finder implements \IteratorAggregate, \Countable
 
         $minDepth = 0;
         $maxDepth = \PHP_INT_MAX;
+        $excludedDepths = [];
 
         foreach ($this->depths as $comparator) {
             switch ($comparator->getOperator()) {
                 case '>':
-                    $minDepth = $comparator->getTarget() + 1;
+                    $minDepth = max($minDepth, $comparator->getTarget() + 1);
                     break;
                 case '>=':
-                    $minDepth = $comparator->getTarget();
+                    $minDepth = max($minDepth, $comparator->getTarget());
                     break;
                 case '<':
-                    $maxDepth = $comparator->getTarget() - 1;
+                    $maxDepth = min($maxDepth, $comparator->getTarget() - 1);
                     break;
                 case '<=':
-                    $maxDepth = $comparator->getTarget();
+                    $maxDepth = min($maxDepth, $comparator->getTarget());
+                    break;
+                case '!=':
+                    $excludedDepths[] = $comparator;
                     break;
                 default:
-                    $minDepth = $maxDepth = $comparator->getTarget();
+                    $minDepth = max($minDepth, $comparator->getTarget());
+                    $maxDepth = min($maxDepth, $comparator->getTarget());
             }
         }
 
@@ -792,10 +797,15 @@ class Finder implements \IteratorAggregate, \Countable
             $iterator = new ExcludeDirectoryFilterIterator($iterator, $exclude);
         }
 
-        $iterator = new \RecursiveIteratorIterator($iterator, \RecursiveIteratorIterator::SELF_FIRST);
+        $depthIterator = new \RecursiveIteratorIterator($iterator, \RecursiveIteratorIterator::SELF_FIRST);
+        $iterator = $depthIterator;
 
         if ($minDepth > 0 || $maxDepth < \PHP_INT_MAX) {
-            $iterator = new DepthRangeFilterIterator($iterator, $minDepth, $maxDepth);
+            $iterator = new DepthRangeFilterIterator($depthIterator, $minDepth, $maxDepth);
+        }
+
+        foreach ($excludedDepths as $comparator) {
+            $iterator = new \CallbackFilterIterator($iterator, static fn () => $comparator->test($depthIterator->getDepth()));
         }
 
         if ($this->mode) {
@@ -840,16 +850,12 @@ class Finder implements \IteratorAggregate, \Countable
      */
     private function normalizeDir(string $dir): string
     {
-        if ('/' === $dir) {
-            return $dir;
+        if (preg_match('#^([a-zA-Z][a-zA-Z0-9.+-]*://)(.*)$#s', $dir, $matches)) {
+            return $matches[1].('' === $matches[2] ? '' : rtrim($matches[2], '/'.\DIRECTORY_SEPARATOR).'/');
         }
 
-        $dir = rtrim($dir, '/'.\DIRECTORY_SEPARATOR);
+        $trimmed = rtrim($dir, '/'.\DIRECTORY_SEPARATOR);
 
-        if (preg_match('#^[a-zA-Z][a-zA-Z0-9.+-]*://#', $dir)) {
-            $dir .= '/';
-        }
-
-        return $dir;
+        return '' === $trimmed && '' !== $dir ? $dir[0] : $trimmed;
     }
 }

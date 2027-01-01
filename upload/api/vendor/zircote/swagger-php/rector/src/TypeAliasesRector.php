@@ -54,12 +54,11 @@ CODE_SAMPLE
         return [Attribute::class, New_::class];
     }
 
+    /**
+     * @param Attribute|New_ $node
+     */
     public function refactor(Node $node): ?Node
     {
-        if (!$node instanceof Attribute && !$node instanceof New_) {
-            return null;
-        }
-
         $class = $node instanceof Attribute ? $node->name : $node->class;
         if (!$class instanceof Node\Name || !$this->isOpenApiClass($this->getName($class))) {
             return null;
@@ -79,7 +78,7 @@ CODE_SAMPLE
             }
         }
 
-        if (null === $type) {
+        if (!$type instanceof Arg) {
             return null;
         }
 

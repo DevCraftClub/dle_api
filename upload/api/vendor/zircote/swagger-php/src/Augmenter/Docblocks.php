@@ -10,6 +10,7 @@ use OpenApi\Contracts\AttributeInterface;
 use OpenApi\Spec as OA;
 use OpenApi\Specification;
 use OpenApi\Undefined;
+use OpenApi\Utils\ClassReflector;
 use OpenApi\Utils\DocBlockParser;
 use OpenApi\Utils\PipeInterface;
 
@@ -148,7 +149,11 @@ class Docblocks implements PipeInterface
             return;
         }
 
-        $docblock = $this->getDocComment($property->schema) ?? $this->getDocComment($property);
+        $docblock = $this->getDocComment($property->schema);
+        // a property built in code may have its class as reflector, whose docblock describes the class
+        if ($docblock === null && !$property->getReflector() instanceof \ReflectionClass) {
+            $docblock = $this->getDocComment($property);
+        }
         if ($docblock !== null) {
             $this->augmentPropertyDocumentation($property->schema, $docblock);
         }
@@ -273,12 +278,8 @@ class Docblocks implements PipeInterface
             return null;
         }
 
-        if ($reflector instanceof \ReflectionParameter && $reflector->isPromoted()) {
-            $function = $reflector->getDeclaringFunction();
-            $class = $function instanceof \ReflectionMethod ? $function->getDeclaringClass() : null;
-            if ($class?->hasProperty($reflector->getName())) {
-                $reflector = $class->getProperty($reflector->getName());
-            }
+        if ($reflector instanceof \ReflectionParameter) {
+            $reflector = ClassReflector::promotedProperty($reflector) ?? $reflector;
         }
 
         if (!method_exists($reflector, 'getDocComment')) {

@@ -39,7 +39,8 @@ final class VcsIgnoredFilterIterator extends \FilterIterator
     public function __construct(\Iterator $iterator, string $baseDir)
     {
         $this->searchDir = rtrim($this->normalizePath($baseDir), '/').'/';
-        $this->baseDir = $this->normalizePath(realpath($baseDir) ?: $baseDir);
+        // realpath() does not resolve stream wrapper URLs, to which the Finder adds a trailing slash
+        $this->baseDir = $this->normalizePath(realpath($baseDir) ?: rtrim($baseDir, '/'));
         $this->realSearchDir = rtrim($this->baseDir, '/').'/';
 
         foreach ([$this->baseDir, ...$this->parentDirectoriesUpwards($this->baseDir)] as $directory) {
@@ -97,7 +98,7 @@ final class VcsIgnoredFilterIterator extends \FilterIterator
                     continue;
                 }
 
-                $fileRelativePath = substr($path, \strlen($parentDirectory) + 1);
+                $fileRelativePath = substr($path, \strlen(rtrim($parentDirectory, '/')) + 1);
 
                 foreach ($rules as [$regex, $isNegated, $isDirOnly]) {
                     if ($isDirOnly && !$isDir) {
@@ -126,10 +127,10 @@ final class VcsIgnoredFilterIterator extends \FilterIterator
         $parentDirectory = $from;
 
         while (true) {
-            $newParentDirectory = \dirname($parentDirectory);
+            $newParentDirectory = $this->normalizePath(\dirname($parentDirectory));
 
-            // dirname('/') = '/'
-            if ($newParentDirectory === $parentDirectory) {
+            // dirname('/') = '/', dirname('scheme:') = '.'
+            if ($newParentDirectory === $parentDirectory || '.' === $newParentDirectory) {
                 break;
             }
 
@@ -204,7 +205,8 @@ final class VcsIgnoredFilterIterator extends \FilterIterator
 
         $rules = [];
 
-        foreach (preg_split('~\r\n?|\n~', file_get_contents($path)) as $line) {
+        // git skips a UTF-8 BOM at the start of the file
+        foreach (preg_split('~^\xEF\xBB\xBF|\r\n?|\n~', file_get_contents($path)) as $line) {
             // only a line starting with "#" is a comment, and only trailing spaces are stripped
             if (str_starts_with($line, '#')) {
                 continue;
@@ -224,8 +226,8 @@ final class VcsIgnoredFilterIterator extends \FilterIterator
                 continue;
             }
 
-            if (str_starts_with($line, '#')) {
-                // the leading "!" is already stripped, so a "#" here starts a pattern, not a comment
+            if (str_starts_with($line, '#') || str_starts_with($line, "\xEF\xBB\xBF")) {
+                // the leading "!" and BOM are already stripped, so a "#" or a BOM here starts a pattern
                 $line = '\\'.$line;
             }
 

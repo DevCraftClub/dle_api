@@ -73,7 +73,7 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
     protected function resolveFQCNRefs(Specification $specification, ComponentIndex $index): void
     {
-        /** @var list<array{AttributeInterface, string, string}> $reports the attribute the ref is written on, and the message before and after its location */
+        /** @var list<array{AttributeInterface, string, array<string, string>}> $reports the attribute the ref is written on, the message and its context */
         $reports = [];
 
         $specification->getWalker()->eachRef(function (RefInterface $attribute, AttributeInterface $writtenOn) use ($index, &$reports): void {
@@ -84,7 +84,7 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
             if (str_starts_with($ref, '#/')) {
                 if ($this->isDangling($ref, $index)) {
-                    $reports[] = [$writtenOn, "Reference \"{$ref}\" points to no component", ''];
+                    $reports[] = [$writtenOn, 'Reference "{ref}" points to no component', ['ref' => $ref]];
                 }
 
                 return;
@@ -107,13 +107,21 @@ class Refs implements PipeInterface, LoggerAwareInterface
             $matches = $index->findAllByKey($key, $bucket);
             if (count($matches) > 1) {
                 $names = array_map(static fn (AttributeInterface $component): string => ComponentName::of($component) ?? '(unnamed)', $matches);
-                $reports[] = [$writtenOn, "Reference \"{$key}\" is ambiguous, it names several {$bucket} (" . implode(', ', $names) . ')', '; reference one by name'];
+                $reports[] = [$writtenOn, 'Reference "{ref}" is ambiguous, it names several {bucket} ({names})', [
+                    'ref' => (string) $key,
+                    'bucket' => $bucket,
+                    'names' => implode(', ', $names),
+                    'hint' => 'reference one by name',
+                ]];
 
                 return;
             }
 
             $named = $this->pointerFor((string) $key, $index);
-            $reports[] = [$writtenOn, "Reference \"{$key}\" matches no component", $named !== null ? "; a component of that name exists, use \"{$named}\"" : ''];
+            $reports[] = [$writtenOn, 'Reference "{ref}" matches no component', [
+                'ref' => (string) $key,
+                ...($named !== null ? ['hint' => "a component of that name exists, use \"{$named}\""] : []),
+            ]];
         });
 
         if ($reports === []) {
@@ -121,13 +129,8 @@ class Refs implements PipeInterface, LoggerAwareInterface
         }
 
         $holders = new LocatedHolders($specification);
-        $messages = [];
-        foreach ($reports as [$writtenOn, $head, $tail]) {
-            $messages[$head . $holders->location($writtenOn) . $tail] = true;
-        }
-
-        foreach (array_keys($messages) as $message) {
-            $this->logger?->error($message);
+        foreach ($reports as [$writtenOn, $message, $context]) {
+            $this->logger?->error($message, [...$context, 'at' => $holders->locatedFor($writtenOn)]);
         }
     }
 
@@ -155,18 +158,11 @@ class Refs implements PipeInterface, LoggerAwareInterface
      */
     protected function bucketFor(AttributeInterface $attribute): string
     {
-        return match (true) {
-            $attribute instanceof OA\Response => 'responses',
-            $attribute instanceof OA\Parameter => 'parameters',
-            $attribute instanceof OA\RequestBody => 'requestBodies',
-            $attribute instanceof OA\Header => 'headers',
-            $attribute instanceof OA\Link => 'links',
-            $attribute instanceof OA\Example => 'examples',
-            $attribute instanceof OA\PathItem => 'pathItems',
-            $attribute instanceof OA\Callback => 'callbacks',
-            $attribute instanceof OA\Security\Scheme => 'securitySchemes',
-            default => 'schemas',
-        };
+        if ($attribute instanceof OA\MediaType) {
+            return 'schemas';
+        }
+
+        return ComponentName::bucketOf($attribute) ?? 'schemas';
     }
 
     /**
