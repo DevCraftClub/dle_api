@@ -104,7 +104,7 @@ class InvokableCommand implements SignalableCommandInterface
             }
 
             if ($input = MapInput::tryFrom($parameter)) {
-                $inputArguments = array_map(static fn (Argument $a) => $a->toInputArgument(), iterator_to_array($input->getArguments(), false));
+                $inputArguments = \array_map(static fn (Argument $a) => $a->toInputArgument(), iterator_to_array($input->getArguments(), false));
 
                 // make sure optional arguments are defined after required ones
                 usort($inputArguments, static fn (InputArgument $a, InputArgument $b) => (int) $b->isRequired() - (int) $a->isRequired());
@@ -248,7 +248,7 @@ class InvokableCommand implements SignalableCommandInterface
         foreach ($this->invokable->getParameters() as $parameter) {
             if ($spec = Argument::tryFrom($parameter)) {
                 if ($attribute = $spec->getInteractiveAttribute()) {
-                    $this->interactions[] = new Interaction($invokableThis, $attribute);
+                    $this->interactions[] = new Interaction($invokableThis ?? $this->command, $attribute);
                 }
 
                 continue;
@@ -259,7 +259,7 @@ class InvokableCommand implements SignalableCommandInterface
             }
         }
 
-        if (!$class = $this->invokable->getClosureCalledClass()) {
+        if (!$invokableThis || !$class = $this->invokable->getClosureCalledClass()) {
             return;
         }
 

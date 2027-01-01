@@ -14,15 +14,16 @@ use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerAwareTrait;
 
 /**
- * Drops security requirements written as a bare scheme name, and reports raw arrays.
+ * Drops security requirements written as a bare scheme name, and converts raw arrays.
  *
  * Classic reads `security: ['bearerAuth']` as `bearerAuth` with no scopes. Spec takes a
  * `Security\Requirement` per entry, so a string is reported and dropped. An operation left with
  * no requirements falls back to the ones above it, rather than declaring itself public with an
  * empty list.
  *
- * A raw array, `['bearerAuth' => []]` or `['bearerAuth']`, still compiles and is kept, but is
- * reported: the array form is removed in 8.0, and {@see SecurityToRequirementRector} rewrites it.
+ * A raw array, `['bearerAuth' => []]` or `['bearerAuth']`, is reported and replaced by a
+ * `Security\Requirement` naming the same schemes, so that later augmenters see one form only. The
+ * array form is removed in 8.0, and {@see SecurityToRequirementRector} rewrites it.
  *
  * Runs before `PathItems`, which clones path item requirements onto their operations.
  *
@@ -59,22 +60,21 @@ class SecurityRequirements implements PipeInterface, LoggerAwareInterface
         $security = [];
         foreach ($holder->security as $item) {
             if (is_string($item)) {
-                $this->logger?->error(sprintf(
-                    'Security requirement "%s" is a bare scheme name, omitted; use new Security\Requirement(scheme: \'%s\') in %s',
-                    $item,
-                    $item,
-                    $holder->getSourceLocation(),
-                ));
+                $this->logger?->error('Security requirement "{scheme}" is a bare scheme name, omitted', [
+                    'scheme' => $item,
+                    'hint' => "use new Security\\Requirement(scheme: '{$item}')",
+                    'at' => $holder,
+                ]);
                 continue;
             }
 
             if (is_array($item)) {
-                $this->logger?->notice(sprintf(
-                    'Security requirement %s is a raw array, use Security\Requirement (array form removed in 8.0; rector rule %s rewrites it) in %s',
-                    json_encode($item, JSON_UNESCAPED_SLASHES),
-                    SecurityToRequirementRector::class,
-                    $holder->getSourceLocation(),
-                ));
+                $this->logger?->notice('Security requirement {requirement} is a raw array, use Security\\Requirement (array form removed in 8.0; rector rule {rule} rewrites it)', [
+                    'requirement' => json_encode($item, JSON_UNESCAPED_SLASHES),
+                    'rule' => SecurityToRequirementRector::class,
+                    'at' => $holder,
+                ]);
+                $item = new OA\Security\Requirement(schemes: $item);
             }
 
             $security[] = $item;

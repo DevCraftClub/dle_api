@@ -80,14 +80,13 @@ CODE_SAMPLE
         return [Attribute::class, New_::class, Class_::class];
     }
 
+    /**
+     * @param Attribute|New_|Class_ $node
+     */
     public function refactor(Node $node): ?Node
     {
         if ($node instanceof Class_) {
             return $this->refactorSubclass($node);
-        }
-
-        if (!$node instanceof Attribute && !$node instanceof New_) {
-            return null;
         }
 
         // an attribute names its class in `name`, a `new` expression in `class`
@@ -208,7 +207,7 @@ CODE_SAMPLE
 
         $constructor = (new \ReflectionClass($class))->getConstructor();
 
-        return $this->parameters[$class] = $constructor
+        return $this->parameters[$class] = $constructor instanceof \ReflectionMethod
             ? array_map(static fn (\ReflectionParameter $p): string => $p->getName(), $constructor->getParameters())
             : [];
     }

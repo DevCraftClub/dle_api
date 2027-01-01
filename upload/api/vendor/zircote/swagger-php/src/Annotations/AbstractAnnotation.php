@@ -99,6 +99,9 @@ abstract class AbstractAnnotation implements \JsonSerializable
      */
     public static $_blacklist = ['_context', '_unmerged', '_analysis', 'attachables'];
 
+    /**
+     * @param array<string, mixed> $properties
+     */
     public function __construct(array $properties)
     {
         if (isset($properties['_context'])) {
@@ -653,7 +656,7 @@ abstract class AbstractAnnotation implements \JsonSerializable
      */
     protected function nested(AbstractAnnotation $annotation, Context $nestedContext): self
     {
-        if (property_exists($annotation, '_context') && $annotation->_context === $this->_context) {
+        if ($annotation->_context === $this->_context) {
             $annotation->_context = $nestedContext;
         }
 

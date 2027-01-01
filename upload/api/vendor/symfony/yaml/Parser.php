@@ -44,13 +44,13 @@ class Parser
     private array $skippedLineNumbers = [];
     private array $locallySkippedLineNumbers = [];
     private array $refsBeingParsed = [];
+    private ?string $blockAnchor = null;
     private ?ParserState $state = null;
     private ?array $nextLineNumbers = null;
     private int $linesOffset = 0;
     private int $linesIndentation = 0;
     private ?array $linesIndentations = null;
     private array $replacedLines = [];
-    private array $commentIndentations = [];
 
     public function __construct(int $maxNestingLevel = self::DEFAULT_MAX_NESTING_LEVEL, int $maxAliasesForCollections = self::DEFAULT_MAX_ALIASES_FOR_COLLECTIONS)
     {
@@ -174,6 +174,22 @@ class Parser
             }
         }
 
+        // the root collection can be indented, and a collection can be more indented than the anchor on the line before it
+        if (' ' === $this->currentLine[0] && (null !== $this->blockAnchor || 0 === $this->getState()->currentNestingLevel && $this->startsBlockCollection(ltrim($this->currentLine, ' ')))) {
+            $this->currentLineNb = -1;
+            $this->currentLine = '';
+
+            $data = $this->parseBlock($this->getRealCurrentLineNb() + 1, $this->getNextEmbedBlock(), $flags);
+
+            while ($this->moveToNextLine()) {
+                if (!$this->isCurrentLineEmpty()) {
+                    throw new ParseException('Unable to parse.', $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
+                }
+            }
+
+            return $data;
+        }
+
         // Resolves the tag and returns if end of the document
         if (null !== $tag = $this->getLineTag($this->currentLine, $flags, false)) {
             do {
@@ -184,7 +200,7 @@ class Parser
         }
 
         do {
-            if ($this->isCurrentLineEmpty()) {
+            if ($this->isCurrentLineEmpty() || (' ' === $this->currentLine[0] && '' === trim($this->currentLine, " \t"))) {
                 continue;
             }
 
@@ -243,13 +259,14 @@ class Parser
                         $subTag,
                         $this->parseBlock($this->getRealCurrentLineNb() + 1, $this->getNextEmbedBlock(null, true), $flags)
                     );
-                } elseif (self::preg_match('/^'.self::TAG_PATTERN.'[ \t]+'.self::BLOCK_SCALAR_HEADER_PATTERN.'$/', $values['value'])) {
+                } elseif (self::preg_match('/^(?:'.self::TAG_PATTERN.'[ \t]+)?'.self::BLOCK_SCALAR_HEADER_PATTERN.'$/', $values['value'])) {
                     $data[] = $this->parseValue($values['value'], $flags, $context);
                 } else {
                     if (
                         isset($values['leadspaces'])
                         && (
-                            '!' === $values['value'][0]
+                            // a tagged quoted string that is not a mapping key can span several lines, like an untagged one
+                            ('!' === $values['value'][0] && !self::preg_match('/^![^ \t]*+[ \t]++(?=["\'])(?!'.Inline::REGEX_QUOTED_STRING.' *+:(?:[ \t]|$))/', $values['value']))
                             || self::preg_match('#^(?P<key>'.Inline::REGEX_QUOTED_STRING.'|[^ \'"\{\[](?:[^ :]++| ++(?!:(?:\s|$))|:(?!\s|$))*+) *+\:(\s++(?P<value>(?:\s*+\S)++))?\s*+$#u', $this->trimTag($values['value']), $matches)
                         )
                     ) {
@@ -275,7 +292,7 @@ class Parser
                 && (!str_contains($values['key'], ' #') || \in_array($values['key'][0], ['"', "'"], true))
             ) {
                 if ($context && 'sequence' == $context) {
-                    throw new ParseException('You cannot define a mapping item when in a sequence.', $this->currentLineNb + 1, $this->currentLine, $this->filename);
+                    throw new ParseException('You cannot define a mapping item when in a sequence.', $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
                 }
                 $context = 'mapping';
 
@@ -325,7 +342,7 @@ class Parser
 
                         if (!\array_key_exists($refName, $this->refs)) {
                             if (false !== $pos = array_search($refName, $this->refsBeingParsed, true)) {
-                                throw new ParseException(\sprintf('Circular reference [%s] detected for reference "%s".', implode(', ', array_merge(\array_slice($this->refsBeingParsed, $pos), [$refName])), $refName), $this->currentLineNb + 1, $this->currentLine, $this->filename);
+                                throw new ParseException(\sprintf('Circular reference [%s] detected for reference "%s".', implode(', ', array_merge(\array_slice($this->refsBeingParsed, $pos), [$refName])), $refName), $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
                             }
 
                             throw new ParseException(\sprintf('Reference "%s" does not exist.', $refName), $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
@@ -352,7 +369,13 @@ class Parser
                         } else {
                             $value = $this->getNextEmbedBlock();
                         }
-                        $parsed = $this->parseBlock($currentLineNumber + 1, $value, $flags);
+
+                        // a flow collection can span several lines
+                        if (isset($values['value'][0]) && ('{' === $value[0] || '[' === $value[0])) {
+                            $parsed = $this->parseValue($value, $flags, $context);
+                        } else {
+                            $parsed = $this->parseBlock($currentLineNumber + 1, $value, $flags);
+                        }
 
                         if (\is_array($value)) {
                             $block = $value;
@@ -367,7 +390,7 @@ class Parser
                             throw new ParseException('YAML merge keys used with a scalar value instead of an array.', $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
                         }
 
-                        if (self::preg_match('/^(?:[ \t]*+(?:#.*+)?\n)*+[ \t]*+(?:\[|-(?:\s|$))/', $value instanceof \Closure ? $this->getBlockText($block, true) : $value)) {
+                        if (self::preg_match('/^(?:[ \t]*+(?:&[^ \t\n]++(?<!:)[ \t]*+)?+(?:#.*+)?\n)*+[ \t]*+(?:(?:&[^ \t\n]++(?<!:)[ \t]++)?+\[|-(?:\s|$))/', $value instanceof \Closure ? $this->getBlockText($block, true) : $value)) {
                             // If the value associated with the merge key is a sequence, then this sequence is expected to contain mapping nodes
                             // and each of these nodes is merged in turn according to its order in the sequence. Keys in mapping nodes earlier
                             // in the sequence override keys specified in later mapping nodes.
@@ -428,6 +451,10 @@ class Parser
                                 $value = (array) $value;
                             }
 
+                            if (!\is_array($value)) {
+                                throw new ParseException('YAML merge keys used with a scalar value instead of an array.', $realCurrentLineNbKey + 1, $this->currentLine, $this->filename);
+                            }
+
                             $data += $value;
                         } elseif ($allowOverwrite || !isset($data[$key])) {
                             if (!$allowOverwrite && \array_key_exists($key, $data)) {
@@ -470,7 +497,18 @@ class Parser
                 }
 
                 try {
-                    return Inline::parse($this->lexInlineQuotedString(), $flags, $this->refs, $this->state);
+                    $cursor = 0;
+                    $value = Inline::parse($this->lexInlineQuotedString($cursor), $flags, $this->refs, $this->state);
+
+                    do {
+                        if ('' !== preg_replace('/\s*(#.*)?$/A', '', $rest = substr($this->currentLine, $cursor))) {
+                            throw new ParseException(\sprintf('Unexpected characters near "%s".', $rest));
+                        }
+
+                        $cursor = 0;
+                    } while ($this->moveToNextLine());
+
+                    return null !== $tag ? new TaggedValue($tag, $value) : $value;
                 } catch (ParseException $e) {
                     $e->setParsedLine($this->getRealCurrentLineNb() + 1);
                     $e->setSnippet($this->currentLine);
@@ -491,7 +529,7 @@ class Parser
                         }
                     }
 
-                    return $parsedMapping;
+                    return null !== $tag ? new TaggedValue($tag, $parsedMapping) : $parsedMapping;
                 } catch (ParseException $e) {
                     $e->setParsedLine($this->getRealCurrentLineNb() + 1);
                     $e->setSnippet($this->currentLine);
@@ -512,7 +550,7 @@ class Parser
                         }
                     }
 
-                    return $parsedSequence;
+                    return null !== $tag ? new TaggedValue($tag, $parsedSequence) : $parsedSequence;
                 } catch (ParseException $e) {
                     $e->setParsedLine($this->getRealCurrentLineNb() + 1);
                     $e->setSnippet($this->currentLine);
@@ -553,12 +591,12 @@ class Parser
                         if ('#' === ($trimmedLine[0] ?? '')) {
                             continue;
                         }
-                        // If the indentation is not consistent at offset 0, it is to be considered as a ParseError
-                        if (0 === $this->offset && isset($line[0]) && ' ' === $line[0]) {
+                        // at offset 0, an indented line can continue the string, but neither start it nor be a mapping key
+                        if (0 === $this->offset && isset($line[0]) && ' ' === $line[0] && ('' === $value || str_ends_with($trimmedLine, ':'))) {
                             throw new ParseException('Unable to parse.', $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
                         }
 
-                        if (str_contains($line, ': ')) {
+                        if ($this->containsMappingIndicator($line)) {
                             throw new ParseException('Mapping values are not allowed in multi-line blocks.', $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
                         }
 
@@ -587,7 +625,7 @@ class Parser
                     }
 
                     try {
-                        return Inline::parse(trim($value), 0, $this->refs, $this->state);
+                        return Inline::parse(trim($value), $flags, $this->refs, $this->state);
                     } catch (ParseException) {
                         // fall-through to the ParseException thrown below
                     }
@@ -643,11 +681,20 @@ class Parser
 
         $this->getState()->enterNestingLevel($offset + 1, $this->currentLine, $this->filename);
 
+        $nodeCount = $this->getState()->nodeCount;
+
         try {
-            return $parser->doParse($yaml, $flags);
+            $data = $parser->doParse($yaml, $flags);
         } finally {
             $this->getState()->leaveNestingLevel();
         }
+
+        if (null !== $parser->blockAnchor) {
+            $this->refs[$parser->blockAnchor] = $data;
+            $this->getState()->anchorNodeCounts[$parser->blockAnchor] = $this->getState()->nodeCount - $nodeCount;
+        }
+
+        return $data;
     }
 
     /**
@@ -717,17 +764,15 @@ class Parser
                 } else {
                     $newIndent = $this->getCurrentLineIndentation();
                     $nextContentLine = substr($this->currentLine, $newIndent);
+
+                    if (0 === $newIndent && !$this->isStringUnIndentedCollectionItem()) {
+                        throw new ParseException('Indentation problem.', $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
+                    }
                 }
             } while (!$EOF && null === $newIndent);
 
             for ($i = 0; $i < $movements; ++$i) {
                 $this->moveToPreviousLine();
-            }
-
-            $unindentedEmbedBlock = $this->isStringUnIndentedCollectionItem();
-
-            if (!$this->isCurrentLineEmpty() && 0 === $newIndent && !$unindentedEmbedBlock) {
-                throw new ParseException('Indentation problem.', $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
             }
         } else {
             $newIndent = $indentation;
@@ -737,7 +782,9 @@ class Parser
 
         if ($this->getCurrentLineIndentation() >= $newIndent) {
             $data[] = substr($this->currentLine, $newIndent ?? 0);
-        } elseif ($this->isCurrentLineEmpty() || $this->isCurrentLineComment()) {
+        } elseif ($this->isCurrentLineComment()) {
+            $data[] = ltrim($this->currentLine, ' ');
+        } elseif ($this->isCurrentLineEmpty()) {
             $data[] = $this->currentLine;
         } else {
             $this->moveToPreviousLine();
@@ -745,7 +792,7 @@ class Parser
             return '';
         }
 
-        $nextContentLine = $nextContentLine ?? $data[0];
+        $nextContentLine ??= $data[0];
 
         if ($inSequence && $oldLineIndentation === $newIndent && isset($nextContentLine[0]) && '-' === $nextContentLine[0]) {
             // the previous line contained a dash but no item content, this line is a sequence item with the same indentation
@@ -756,14 +803,14 @@ class Parser
         }
 
         $isItUnindentedCollection = $this->isStringUnIndentedCollectionItem();
-        $isItComment = $this->isCurrentLineComment();
+        $isItComment = $this->isCurrentLineEmpty();
         $firstLineNumber = $this->currentLineNb;
         $inPlace = false;
 
         while ($this->moveToNextLine()) {
             if ($isItComment && !$isItUnindentedCollection) {
                 $isItUnindentedCollection = $this->isStringUnIndentedCollectionItem();
-                $isItComment = $this->isCurrentLineComment();
+                $isItComment = $this->isCurrentLineEmpty();
             }
 
             if (null !== $this->nextLineNumbers) {
@@ -799,7 +846,7 @@ class Parser
             if ($indent >= $newIndent) {
                 $data[] = substr($this->currentLine, $newIndent ?? 0);
             } elseif ($this->isCurrentLineComment()) {
-                $data[] = $this->currentLine;
+                $data[] = ltrim($this->currentLine, ' ');
             } elseif (0 == $indent) {
                 $this->moveToPreviousLine();
 
@@ -827,8 +874,8 @@ class Parser
             return (string) substr($line, $indentation ?? 0);
         }
 
-        // a comment line that is less indented than the block is kept as is
-        return $line;
+        // a comment line that is less indented than the block cannot be part of a block scalar
+        return ltrim($line, ' ');
     }
 
     /**
@@ -904,6 +951,22 @@ class Parser
         }
 
         $this->skipLines($lineNumber);
+
+        if ($this->getLine(0) === $line = $this->extractBlockAnchor($this->getLine(0))) {
+            return;
+        }
+
+        $this->replacedLines[0] = $line;
+
+        $lineNumber = 0;
+
+        // remove the lines left without content
+        while ($lineNumber < $this->numberOfParsedLines - 1 && self::preg_match('/^[ \t]*+(?:#.*+)?+$/', $this->getLine($lineNumber))) {
+            $lineNumber = max($lineNumber + 1, min($this->getNextContentLineNumber($lineNumber), $this->numberOfParsedLines - 1));
+        }
+
+        $this->skipLines($lineNumber);
+        $this->replacedLines[0] = $this->unindentScalar($this->getLine(0));
     }
 
     private function skipLines(int $count): void
@@ -927,7 +990,7 @@ class Parser
     }
 
     /**
-     * Returns the text of a nested block, or only its first line that is neither empty nor a comment.
+     * Returns the text of a nested block, or only its first line that is neither empty, nor a comment, nor an anchor.
      */
     private function getBlockText(array $block, bool $firstContentLineOnly = false): string
     {
@@ -945,7 +1008,7 @@ class Parser
         while ($lineNumber < $parser->numberOfParsedLines - 1) {
             $lineNumber = min($parser->getNextContentLineNumber($lineNumber), $parser->numberOfParsedLines - 1);
 
-            if ($lineNumber === $parser->numberOfParsedLines - 1 || !self::preg_match('/^[ \t]*+(?:#.*+)?$/', $parser->getLine($lineNumber))) {
+            if ($lineNumber === $parser->numberOfParsedLines - 1 || !self::preg_match('/^[ \t]*+(?:&[^ \t]++(?<!:)[ \t]*+)?+(?:#.*+)?$/', $parser->getLine($lineNumber))) {
                 break;
             }
 
@@ -1026,18 +1089,8 @@ class Parser
             return '';
         }
 
-        // a comment line that is less indented than a block is kept as is by that block
-        if (!isset($this->commentIndentations[$indentation])) {
-            $this->commentIndentations[$indentation] = 0;
-
-            foreach ($this->linesIndentations as $blockIndentation) {
-                if ($indentation - $this->commentIndentations[$indentation] >= $blockIndentation) {
-                    $this->commentIndentations[$indentation] += $blockIndentation;
-                }
-            }
-        }
-
-        return substr($line, $this->commentIndentations[$indentation]);
+        // a comment line that is less indented than the block cannot be part of a block scalar
+        return substr($line, $indentation);
     }
 
     private function getLines(): array
@@ -1109,10 +1162,10 @@ class Parser
 
             if (!\array_key_exists($value, $this->refs)) {
                 if (false !== $pos = array_search($value, $this->refsBeingParsed, true)) {
-                    throw new ParseException(\sprintf('Circular reference [%s] detected for reference "%s".', implode(', ', array_merge(\array_slice($this->refsBeingParsed, $pos), [$value])), $value), $this->currentLineNb + 1, $this->currentLine, $this->filename);
+                    throw new ParseException(\sprintf('Circular reference [%s] detected for reference "%s".', implode(', ', array_merge(\array_slice($this->refsBeingParsed, $pos), [$value])), $value), $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
                 }
 
-                throw new ParseException(\sprintf('Reference "%s" does not exist.', $value), $this->currentLineNb + 1, $this->currentLine, $this->filename);
+                throw new ParseException(\sprintf('Reference "%s" does not exist.', $value), $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
             }
 
             $this->getState()->countAlias($value, $this->refs[$value], $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
@@ -1148,21 +1201,40 @@ class Parser
                 return Inline::parse($this->lexInlineSequence($cursor), $flags, $this->refs, $this->state);
             }
 
-            switch ($value[0] ?? '') {
+            // a tagged quoted string can span several lines, like an untagged one
+            $tag = '';
+            if ('!' === ($value[0] ?? '')) {
+                $tagLength = strcspn($value, " \t");
+                $tagLength += strspn($value, " \t", $tagLength);
+
+                if (\in_array($value[$tagLength] ?? '', ['"', "'"], true)) {
+                    $tag = substr($value, 0, $tagLength);
+                }
+            }
+
+            switch ($value[\strlen($tag)] ?? '') {
                 case '"':
                 case "'":
-                    $cursor = \strlen(rtrim($this->currentLine)) - \strlen(rtrim($value));
-                    $parsedValue = Inline::parse($this->lexInlineQuotedString($cursor), $flags, $this->refs, $this->state);
+                    $cursor = \strlen(rtrim($this->currentLine)) - \strlen(rtrim($value)) + \strlen($tag);
+                    $parsedValue = Inline::parse($tag.$this->lexInlineQuotedString($cursor), $flags, $this->refs, $this->state);
 
-                    if (isset($this->currentLine[$cursor]) && preg_replace('/\s*(#.*)?$/A', '', substr($this->currentLine, $cursor))) {
+                    if (isset($this->currentLine[$cursor]) && '' !== preg_replace('/\s*(#.*)?$/A', '', substr($this->currentLine, $cursor))) {
                         throw new ParseException(\sprintf('Unexpected characters near "%s".', substr($this->currentLine, $cursor)));
                     }
 
                     return $parsedValue;
                 default:
                     $lines = [];
+                    $emptyLines = 0;
 
                     while ($this->moveToNextLine()) {
+                        // empty lines only belong to the string when it continues on a following indented line
+                        if ('' === $this->currentLine) {
+                            ++$emptyLines;
+
+                            continue;
+                        }
+
                         // unquoted strings end before the first unindented line
                         if (0 === $this->getCurrentLineIndentation()) {
                             $this->moveToPreviousLine();
@@ -1171,14 +1243,27 @@ class Parser
                         }
 
                         if ($this->isCurrentLineComment()) {
+                            if ($emptyLines > 0) {
+                                $this->moveToPreviousLine();
+                            }
+
                             break;
                         }
 
-                        if ('mapping' === $context && str_contains($this->currentLine, ': ') && !$this->isCurrentLineComment()) {
+                        if ('mapping' === $context && $this->containsMappingIndicator($this->currentLine)) {
                             throw new ParseException('A colon cannot be used in an unquoted mapping value.', $this->getRealCurrentLineNb() + 1, $this->currentLine, $this->filename);
                         }
 
+                        for (; $emptyLines > 0; --$emptyLines) {
+                            $lines[] = '';
+                        }
+
                         $lines[] = trim($this->currentLine);
+                    }
+
+                    // trailing empty lines are not part of the string
+                    for (; $emptyLines > 0; --$emptyLines) {
+                        $this->moveToPreviousLine();
                     }
 
                     for ($i = 0, $linesCount = \count($lines), $previousLineBlank = false; $i < $linesCount; ++$i) {
@@ -1210,6 +1295,14 @@ class Parser
 
             throw $e;
         }
+    }
+
+    /**
+     * Returns whether a line of a multi-line unquoted scalar contains a colon followed by a space, outside of its comment.
+     */
+    private function containsMappingIndicator(string $line): bool
+    {
+        return false !== ($colon = strpos($line, ': ')) && !self::preg_match('/[ \t]#/', substr($line, 0, $colon));
     }
 
     /**
@@ -1401,7 +1494,17 @@ class Parser
 
         // document markers and the properties of the root node are only found at the top level, not in nested blocks
         if (null !== $this->totalNumberOfLines) {
-            return $value;
+            $firstLine = substr($value, 0, strcspn($value, "\n"));
+
+            if ($firstLine === $line = $this->extractBlockAnchor($firstLine)) {
+                return $value;
+            }
+
+            // remove the lines left without content
+            $value = $this->removeLeadingLines('#^(?:[ \t]*+(?:\#[^\n]*+)?+\n)++#', $line.substr($value, \strlen($firstLine)));
+            $firstLine = substr($value, 0, strcspn($value, "\n"));
+
+            return $this->unindentScalar($firstLine).substr($value, \strlen($firstLine));
         }
 
         // remove start of the document marker (---), with the YAML 1.0 directives, or the node properties and block scalar header that can follow it alone, as they were always ignored
@@ -1453,6 +1556,49 @@ class Parser
         }
 
         return preg_replace('#^'.self::TAG_PATTERN.' ++(&[^ ]++)#u', '$2 $1', $value);
+    }
+
+    /**
+     * Removes the anchor of a nested block from its first line, and remembers it.
+     *
+     * The line is left alone when the anchor belongs to the first key of a mapping.
+     */
+    private function extractBlockAnchor(string $line): string
+    {
+        if (!str_contains($line, '&') || !self::preg_match('#^(?P<tag>(?:![^! \t][^ \t]*+[ \t]++)?+)&(?P<ref>[^ \t]++)(?<!:)(?:[ \t]++(?P<value>.*+))?+$#', $line, $matches)) {
+            return $line;
+        }
+
+        $value = $matches['value'] ?? '';
+
+        // block scalars are only supported on the line of the key or of the dash
+        if ($this->startsBlockCollection($value) || self::preg_match('/^(?:'.self::TAG_PATTERN.'[ \t]++)?+'.self::BLOCK_SCALAR_HEADER_PATTERN.'$/', $value)) {
+            return $line;
+        }
+
+        $this->refsBeingParsed[] = $this->blockAnchor = $matches['ref'];
+
+        return '' === $value ? rtrim($matches['tag']) : $matches['tag'].$value;
+    }
+
+    /**
+     * Tells whether a line starts with a sequence item or a mapping key.
+     */
+    private function startsBlockCollection(string $line): bool
+    {
+        $keyCharacters = '(?:[^ \t:]++|[ \t]++(?!\#|:(?:[ \t]|$))|:(?![ \t]|$))*+';
+
+        return 1 === self::preg_match('#^(?:-(?:[ \t]|$)|(?:'.Inline::REGEX_QUOTED_STRING.$keyCharacters.'|[\[\{](?:.*[\]\}])?+(?!.*,)'.$keyCharacters.'|(?![\'"\[\{\#])'.$keyCharacters.')[ \t]*+:(?:[ \t]|$))#', $line);
+    }
+
+    /**
+     * Removes the indentation of a line that follows the anchor of a nested block, unless it starts a collection.
+     */
+    private function unindentScalar(string $line): string
+    {
+        $content = ltrim($line, ' ');
+
+        return '' === $content || '!' === $content[0] || $this->startsBlockCollection($content) ? $line : $content;
     }
 
     private function removeLeadingLines(string $pattern, string $value): string
@@ -1602,7 +1748,9 @@ class Parser
 
                         return $value.$line.$quotation;
                     default:
-                        $line .= $this->currentLine[$cursor];
+                        $length = strcspn($this->currentLine, '\\'.$quotation, $cursor);
+                        $line .= substr($this->currentLine, $cursor, $length);
+                        $cursor += $length - 1;
                 }
             }
 
@@ -1714,13 +1862,14 @@ class Parser
                         break;
                     case '&':
                     case '*':
+                    case '!':
                         $value .= $this->lexInlineAnchorOrAlias($cursor);
                         break;
                     case $closingTag:
                         $value .= $this->currentLine[$cursor];
                         ++$cursor;
 
-                        if ($consumeUntilEol && isset($this->currentLine[$cursor]) && ($whitespaces = strspn($this->currentLine, ' ', $cursor) + $cursor) < \strlen($this->currentLine) && '#' !== $this->currentLine[$whitespaces]) {
+                        if ($consumeUntilEol && isset($this->currentLine[$cursor]) && ($whitespaces = strspn($this->currentLine, " \t", $cursor) + $cursor) < \strlen($this->currentLine) && '#' !== $this->currentLine[$whitespaces]) {
                             throw new ParseException(\sprintf('Unexpected token "%s".', trim(substr($this->currentLine, $cursor))));
                         }
 

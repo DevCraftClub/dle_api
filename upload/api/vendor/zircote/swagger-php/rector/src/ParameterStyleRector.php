@@ -44,7 +44,7 @@ final class ParameterStyleRector extends AbstractRector
 
     public function getRuleDefinition(): RuleDefinition
     {
-        return new RuleDefinition('Rewrite a parameter\'s spaceDelimited:, pipeDelimited: or deepObject: to style:', [new CodeSample(
+        return new RuleDefinition("Rewrite a parameter's spaceDelimited:, pipeDelimited: or deepObject: to style:", [new CodeSample(
             <<<'CODE_SAMPLE'
 #[\OpenApi\Attributes\QueryParameter(name: 'filter', deepObject: true)]
 CODE_SAMPLE,
@@ -59,12 +59,11 @@ CODE_SAMPLE
         return [Attribute::class, New_::class];
     }
 
+    /**
+     * @param Attribute|New_ $node
+     */
     public function refactor(Node $node): ?Node
     {
-        if (!$node instanceof Attribute && !$node instanceof New_) {
-            return null;
-        }
-
         $class = $node instanceof Attribute ? $node->name : $node->class;
         if (!$class instanceof Node\Name || !in_array($this->getName($class), self::CLASSES, true)) {
             return null;
@@ -82,7 +81,7 @@ CODE_SAMPLE
             }
 
             if (in_array($name, self::STYLES, true)) {
-                if (null !== $style || $this->isUnset($arg->value)) {
+                if ($style instanceof Arg || $this->isUnset($arg->value)) {
                     return null;
                 }
 
@@ -90,7 +89,7 @@ CODE_SAMPLE
             }
         }
 
-        if (null === $style) {
+        if (!$style instanceof Arg) {
             return null;
         }
 

@@ -87,12 +87,11 @@ CODE_SAMPLE
         return [Attribute::class, New_::class];
     }
 
+    /**
+     * @param Attribute|New_ $node
+     */
     public function refactor(Node $node): ?Node
     {
-        if (!$node instanceof Attribute && !$node instanceof New_) {
-            return null;
-        }
-
         // an attribute names its class in `name`, a `new` expression in `class`
         $class = $node instanceof Attribute ? $node->name : $node->class;
         if (!$class instanceof Node\Name) {
@@ -108,7 +107,7 @@ CODE_SAMPLE
         }
 
         $accepted = $this->accepts(self::TARGETS[$name]);
-        if (!$accepted) {
+        if ($accepted === []) {
             return null;
         }
 
@@ -140,7 +139,7 @@ CODE_SAMPLE
                 return null;
             }
 
-            if (in_array($name, $accepted, true) && !($arg->value instanceof Node\Expr\Array_ && in_array($name, $lists, true))) {
+            if (in_array($name, $accepted, true) && (!$arg->value instanceof Node\Expr\Array_ || !in_array($name, $lists, true))) {
                 $keep[] = $arg;
             } else {
                 $move[] = $arg;
@@ -158,7 +157,7 @@ CODE_SAMPLE
             array_unshift($move, $ref);
         }
 
-        if (!$move) {
+        if ($move === []) {
             return null;
         }
 
@@ -195,7 +194,7 @@ CODE_SAMPLE
         }
 
         $constructor = (new \ReflectionClass($class))->getConstructor();
-        $names = $constructor
+        $names = $constructor instanceof \ReflectionMethod
             ? array_map(static fn (\ReflectionParameter $p): string => $p->getName(), $constructor->getParameters())
             : [];
 

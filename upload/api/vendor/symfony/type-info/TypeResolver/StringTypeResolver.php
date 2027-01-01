@@ -108,7 +108,7 @@ final class StringTypeResolver implements TypeResolverInterface
 
     private function getTypeFromNode(TypeNode $node, ?TypeContext $typeContext): Type
     {
-        $typeIsCollectionObject = static fn (Type $type): bool => $type->isIdentifiedBy(\Traversable::class) || $type->isIdentifiedBy(\ArrayAccess::class);
+        $typeIsCollectionObject = static fn (Type $type): bool => $type instanceof ObjectType && ($type->isIdentifiedBy(\Traversable::class) || $type->isIdentifiedBy(\ArrayAccess::class));
 
         if ($node instanceof CallableTypeNode) {
             return Type::callable();
@@ -275,12 +275,12 @@ final class StringTypeResolver implements TypeResolverInterface
 
             $type ??= $this->getTypeFromNode($node->type, $typeContext);
 
-            // handle integer ranges as simple integers
-            if ($type->isIdentifiedBy(TypeIdentifier::INT)) {
+            // handle integer and float ranges as simple integers and floats
+            if ($type->isIdentifiedBy(TypeIdentifier::INT, TypeIdentifier::FLOAT)) {
                 return $type;
             }
 
-            $variableTypes = array_map(fn (TypeNode $t): Type => $this->getTypeFromNode($t, $typeContext), $node->genericTypes);
+            $variableTypes = \array_map(fn (TypeNode $t): Type => $this->getTypeFromNode($t, $typeContext), $node->genericTypes);
 
             if ($type instanceof CollectionType) {
                 $asList = $type->isList();
@@ -303,6 +303,11 @@ final class StringTypeResolver implements TypeResolverInterface
             }
 
             if ($typeIsCollectionObject($type)) {
+                if ($type->isIdentifiedBy(\Generator::class)) {
+                    // the types after the key and the value are the ones that are sent and returned
+                    $variableTypes = \array_slice($variableTypes, 0, 2);
+                }
+
                 return match (\count($variableTypes)) {
                     1 => Type::collection($type, $variableTypes[0]),
                     2 => Type::collection($type, $variableTypes[1], $variableTypes[0]),
@@ -401,19 +406,25 @@ final class StringTypeResolver implements TypeResolverInterface
             'true' => Type::true(),
             'false' => Type::false(),
             'int', 'integer', 'positive-int', 'negative-int', 'non-positive-int', 'non-negative-int', 'non-zero-int' => Type::int(),
-            'float', 'double' => Type::float(),
+            'float', 'double', 'positive-float', 'negative-float', 'non-positive-float', 'non-negative-float', 'finite-float' => Type::float(),
             'string',
             'class-string',
             'trait-string',
             'interface-string',
+            'enum-string',
             'callable-string',
             'numeric-string',
+            'decimal-int-string',
+            'non-decimal-int-string',
             'lowercase-string',
             'non-empty-lowercase-string',
+            'uppercase-string',
+            'non-empty-uppercase-string',
             'non-empty-string',
             'non-falsy-string',
             'truthy-string',
             'literal-string',
+            'non-empty-literal-string',
             'html-escaped-string' => Type::string(),
             'resource' => Type::resource(),
             'object' => Type::object(),
@@ -438,7 +449,7 @@ final class StringTypeResolver implements TypeResolverInterface
 
     private function resolveCustomIdentifier(string $identifier, ?TypeContext $typeContext): Type
     {
-        $className = $typeContext ? $typeContext->normalize($identifier) : $identifier;
+        $className = $typeContext ? $typeContext->normalize($identifier) : ltrim($identifier, '\\');
 
         if (!isset(self::$classExistCache[$className])) {
             self::$classExistCache[$className] = false;

@@ -112,7 +112,7 @@ class ByteString extends AbstractString
         $words = trim(preg_replace('/[^a-zA-Z0-9\x7f-\xff]++/', ' ', $this->string));
         $parts = explode(' ', ucwords($words));
         // a leading uppercase letter followed by another one is kept, as in AbstractUnicodeString::camel()
-        $parts[0] = preg_match('/^[A-Z]{2}/', $words) || (1 !== \strlen($parts[0]) && ctype_upper($parts[0])) ? $parts[0] : lcfirst($parts[0]);
+        $parts[0] = preg_match('/^[A-Z]{2}/', $words) ? $parts[0] : lcfirst($parts[0]);
         $str->string = implode('', $parts);
 
         return $str;
@@ -315,7 +315,13 @@ class ByteString extends AbstractString
 
         $replace = \is_array($to) || $to instanceof \Closure ? 'preg_replace_callback' : 'preg_replace';
 
-        set_error_handler(static fn ($t, $m) => throw new InvalidArgumentException($m));
+        $previous = set_error_handler(static function ($type, $msg, $file, $line) use (&$previous) {
+            if (\E_WARNING === $type && __FILE__ === $file) {
+                throw new InvalidArgumentException($msg);
+            }
+
+            return $previous ? $previous($type, $msg, $file, $line) : false;
+        });
 
         try {
             if (null === $string = $replace($fromRegexp, $to, $this->string)) {

@@ -8,6 +8,7 @@ namespace OpenApi\Augmenter;
 
 use OpenApi\Contracts\AttributeInterface;
 use OpenApi\Contracts\RefInterface;
+use OpenApi\Resolver;
 use OpenApi\Spec as OA;
 use OpenApi\Specification;
 use OpenApi\Specification\ComponentName;
@@ -32,6 +33,13 @@ use Psr\Log\LoggerAwareTrait;
  * status code is also reported on its own, as a warning, because it is a response that was
  * meant to nest into an operation.
  *
+ * A component the `Resolver` added, marked `true` under `Resolver::class` in its meta, was not
+ * declared by anyone: the resolver asked for it ahead of knowing whether the document would use it.
+ * It counts as referenced only when something else reaches it, directly or through other such
+ * components, so two that reference only each other go too, and so does one that references
+ * itself. One that is not reached is removed even with removal disabled, and listed at debug
+ * level only. Marked `false` under `metaKey`, it is kept like any other.
+ *
  * @implements PipeInterface<Specification>
  */
 class Cleanup implements PipeInterface, LoggerAwareInterface
@@ -40,8 +48,11 @@ class Cleanup implements PipeInterface, LoggerAwareInterface
 
     protected const MAX_ITERATIONS = 10;
 
-    /** @var list<string> references of the components removed so far, in removal order */
+    /** @var list<AttributeInterface> the components removed so far, in removal order */
     protected array $removed = [];
+
+    /** @var list<AttributeInterface> the components the resolver added that were removed so far, in removal order */
+    protected array $dropped = [];
 
     public function __construct(
         #[Config('Enables/disables removal of unreferenced components.')]
@@ -53,22 +64,36 @@ class Cleanup implements PipeInterface, LoggerAwareInterface
 
     public function __invoke(mixed $payload): mixed
     {
-        if (!$this->enabled) {
-            return null;
+        $settled = false;
+        try {
+            for ($pass = 0; $pass < self::MAX_ITERATIONS && !$settled; ++$pass) {
+                $settled = !$this->cleanup($payload);
+            }
+        } finally {
+            // taken and cleared, so the next build starts empty, also after one that threw
+            [$removed, $dropped] = [$this->removed, $this->dropped];
+            [$this->removed, $this->dropped] = [[], []];
         }
 
-        $this->removed = [];
+        foreach ($dropped as $item) {
+            $this->logger?->debug('{subject} is unreferenced, removed', ['subject' => $item, 'hint' => 'only the resolver asked for it', 'at' => $item]);
+        }
 
-        for ($pass = 0; $pass < self::MAX_ITERATIONS; ++$pass) {
-            if (!$this->cleanup($payload)) {
-                $this->reportRemoved();
-
-                return null;
+        if ($removed !== []) {
+            $count = count($removed);
+            $this->logger?->notice('{count} unreferenced {components} removed', [
+                'count' => $count,
+                'components' => $count === 1 ? 'component' : 'components',
+                'hint' => 'set cleanup.enabled to false to keep ' . ($count === 1 ? 'it' : 'them'),
+            ]);
+            foreach ($removed as $item) {
+                $this->logger?->debug('{subject} is unreferenced, removed', ['subject' => $item, 'at' => $item]);
             }
         }
 
-        $this->reportRemoved();
-        $this->logger?->warning(sprintf('Components cleanup stopped after %d passes, some unused components may remain', self::MAX_ITERATIONS));
+        if (!$settled) {
+            $this->logger?->warning('Components cleanup stopped after {passes} passes, some unused components may remain', ['passes' => self::MAX_ITERATIONS]);
+        }
 
         return null;
     }
@@ -92,16 +117,49 @@ class Cleanup implements PipeInterface, LoggerAwareInterface
         return Group::Reduce;
     }
 
+    /**
+     * A ref counts when something other than a component the resolver added holds it. A component
+     * the resolver added counts only once it is referenced that way, directly or through others
+     * like it, so two that reference only each other, or one that references itself, still go.
+     */
     protected function cleanup(Specification $specification): bool
     {
-        $usedRefs = [];
+        // what the resolver added, by ref; kept or unnamed ones are references like any other
+        $added = [];
+        foreach (ComponentName::BUCKETS as $bucket) {
+            foreach ($specification->{$bucket} as $item) {
+                $name = ComponentName::of($item);
+                if ($name !== null && $item->getMeta(Resolver::class) === true && $item->getMeta($this->metaKey) !== false) {
+                    $added[JsonPointer::ref('components', $bucket, $name)][] = $item;
+                }
+            }
+        }
 
-        $specification->getWalker()->eachRef(static function (RefInterface $attribute) use (&$usedRefs): void {
+        if (!$this->enabled && $added === []) {
+            return false;
+        }
+
+        $usedRefs = [];
+        $collect = static function (RefInterface $attribute) use (&$usedRefs): void {
             $ref = $attribute->getRefValue();
             if ($ref !== null) {
                 $usedRefs[$ref] = true;
             }
-        });
+        };
+
+        $walker = $specification->getWalker();
+        $walker->eachRefOutside(array_merge(...array_values($added)), $collect);
+
+        $reached = [];
+        do {
+            $next = array_diff_key(array_intersect_key($added, $usedRefs), $reached);
+            foreach ($next as $ref => $items) {
+                $reached[$ref] = true;
+                foreach ($items as $item) {
+                    $walker->eachRefIn($item, $collect);
+                }
+            }
+        } while ($next !== []);
 
         $removed = false;
         foreach (ComponentName::BUCKETS as $bucket) {
@@ -116,7 +174,7 @@ class Cleanup implements PipeInterface, LoggerAwareInterface
     /**
      * A component with no name is left alone: nothing can reference it, so "unreferenced"
      * says nothing about whether it is wanted. The compiler reports it instead. A component
-     * marked to be kept is left alone too.
+     * marked to be kept is left alone too. With removal disabled, only what the resolver added goes.
      *
      * @param array<string, true> $usedRefs
      */
@@ -126,9 +184,24 @@ class Cleanup implements PipeInterface, LoggerAwareInterface
         foreach ($specification->{$bucket} as $index => $item) {
             $name = ComponentName::of($item);
             $ref = $name !== null ? JsonPointer::ref('components', $bucket, $name) : null;
-            if ($ref !== null && !isset($usedRefs[$ref]) && $item->getMeta($this->metaKey) !== false) {
-                $this->reportStatusCodeKey($item, $name);
-                $this->removed[] = $ref;
+            if ($ref === null || isset($usedRefs[$ref]) || $item->getMeta($this->metaKey) === false) {
+                continue;
+            }
+
+            if ($item->getMeta(Resolver::class) === true) {
+                $this->dropped[] = $item;
+                unset($specification->{$bucket}[$index]);
+                $removed = true;
+            } elseif ($this->enabled) {
+                if ($item instanceof OA\Response && preg_match(OA\Response::STATUS_CODE_PATTERN, $name) === 1) {
+                    // a response that failed to nest; removing it is right, but not silently
+                    $this->logger?->warning('{subject} is a component named after a status code, removed', [
+                        'subject' => $item,
+                        'hint' => 'it was most likely meant to nest into an operation',
+                        'at' => $item,
+                    ]);
+                }
+                $this->removed[] = $item;
                 unset($specification->{$bucket}[$index]);
                 $removed = true;
             }
@@ -138,49 +211,5 @@ class Cleanup implements PipeInterface, LoggerAwareInterface
         }
 
         return $removed;
-    }
-
-    protected function reportRemoved(): void
-    {
-        if ($this->removed === []) {
-            return;
-        }
-
-        $count = count($this->removed);
-        $this->logger?->notice(sprintf(
-            '%d unreferenced %s removed; set cleanup.enabled to false to keep %s',
-            $count,
-            $count === 1 ? 'component' : 'components',
-            $count === 1 ? 'it' : 'them',
-        ));
-
-        foreach ($this->removed as $ref) {
-            $this->logger?->debug(sprintf('Component "%s" is unreferenced, removed', $ref));
-        }
-    }
-
-    /**
-     * `Response::$response` is the status code when the response is nested in an operation
-     * and the component name when it is not, and `isRoot()` cannot tell the two apart — it
-     * is true whenever the field is set. So a response that fails to nest becomes a component
-     * named after its status code, which nothing references and this then removes.
-     *
-     * Removing it is right, and silence is not: the response the author wrote disappears
-     * from the document with nothing said. This is the last point at which it is visible.
-     *
-     * A component whose key does not look like a status code is left alone. An unreferenced
-     * reusable response is ordinary — a library may declare more than any one document uses.
-     */
-    protected function reportStatusCodeKey(AttributeInterface $item, string $name): void
-    {
-        if (!$item instanceof OA\Response || preg_match(OA\Response::STATUS_CODE_PATTERN, $name) !== 1) {
-            return;
-        }
-
-        $this->logger?->warning(sprintf(
-            'Response "%s" is a component named after a status code, removed; it was most likely meant to nest into an operation in %s',
-            $name,
-            $item->getSourceLocation(),
-        ));
     }
 }

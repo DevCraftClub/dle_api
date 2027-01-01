@@ -45,6 +45,9 @@ use Psr\Log\NullLogger;
  */
 class Builder
 {
+    /** The lists of a `Specification` that a document adds to. */
+    protected const DOCUMENT_LISTS = ['tags', 'pathItems', 'operations', 'schemas', 'responses', 'parameters', 'requestBodies', 'headers', 'securitySchemes', 'links', 'examples', 'mediaTypes', 'callbacks', 'attachables'];
+
     /**
      * @var list<BuilderSource|iterable<BuilderSource>>
      */
@@ -90,6 +93,9 @@ class Builder
 
     /** Whether a document was given; classic mode does not read documents. */
     protected bool $hasDocuments = false;
+
+    /** @var list<Specification> The documents read in the current build, whose root fields are added once every attribute is in. */
+    protected array $documents = [];
 
     /**
      * The class of each plugin that configured the builder, as `PluginDiscovery::classKey()` gives
@@ -173,9 +179,8 @@ class Builder
      * Name components that are not named explicitly.
      *
      * Every augmenter that names a component asks this one namer, so a reference to a component
-     * and the component's own name cannot disagree. It is handed to each augmenter, resolver and
-     * merger implementing `ComponentNamerAwareInterface` when the build runs, and replaces any
-     * namer set on it directly.
+     * and the component's own name cannot disagree. It is handed to whatever the build runs that
+     * implements `ComponentNamerAwareInterface`, and replaces any namer set on it directly.
      */
     public function setComponentNamer(ComponentNamerInterface $componentNamer): static
     {
@@ -187,9 +192,8 @@ class Builder
     /**
      * Read PHP types with this resolver.
      *
-     * It is handed to each augmenter, resolver and merger implementing
-     * `TypeResolverAwareInterface` when the build runs, and replaces any type resolver set on it
-     * directly.
+     * It is handed to the `Resolver` and to whatever else the build runs that implements
+     * `TypeResolverAwareInterface`, and replaces any type resolver set on it directly.
      */
     public function setTypeResolver(Type\TypeResolver $typeResolver): static
     {
@@ -307,7 +311,9 @@ class Builder
      * The callable receives the assembled `Specification` and adds attributes to it with
      * `Specification::add()`. A `$ref` in a contribution resolves as one in a scanned attribute
      * does, and every augmenter sees what was contributed. A contribution carrying a reflector
-     * is treated as the assembler's own; one without is metadata nothing else reaches.
+     * also takes what the pipeline reads from one, such as an operation's summary or a
+     * parameter's type. One without goes in bare, and is augmented like any other attribute.
+     * To tell contributions apart in a later step, mark them with `setMeta()`.
      *
      * Runs during the build, once the `Specification` exists. Hooks accumulate: every one
      * runs, in registration order. Classic mode assembles no `Specification`, so the hooks
@@ -326,16 +332,18 @@ class Builder
      * Add a hand-written OpenAPI 3.1 document to what the sources describe.
      *
      * Takes a JSON or YAML file, by its extension, or a document already decoded into an array.
-     * The `Parser` reads it during the build, and what it holds is added after assembly, where
-     * `withSpecification()` adds attributes: a `$ref` in either one resolves against the other.
+     * The `Parser` reads it during the build, and its paths, components and tags are added after
+     * assembly, where `withSpecification()` adds attributes: a `$ref` in either one resolves
+     * against the other.
      *
      * Where the attributes and the document describe the same thing, the attributes win. The
-     * document's `info`, `servers`, `security` and `externalDocs` are used only where the
-     * attributes have none. A path, operation, component or tag in both goes to the mergers with
+     * document's `info`, `servers`, `security`, `externalDocs` and extensions are used only where
+     * the attributes have none, and are added after every hook, so a hook does not see them. A path, operation, component or tag in both goes to the mergers with
      * the attribute last, so the default mergers keep the attribute's, with a warning.
      *
      * Only OpenAPI 3.1 documents are read. One of another version is read as 3.1, with a warning.
-     * Documents accumulate: each one is added, in registration order. Classic mode assembles no
+     * Documents accumulate: each one is added, in registration order, and a later document wins
+     * over an earlier one where both describe the same thing. Classic mode assembles no
      * `Specification`, so documents are not read there, with a warning.
      *
      * @param string|array<string, mixed> $document
@@ -346,7 +354,9 @@ class Builder
 
         return $this->withSpecification(function (Specification $specification) use ($document): void {
             $parser = new Parser($this->getLogger());
-            $this->addDocument($specification, is_string($document) ? $parser->parseFile($document) : $parser->parse($document));
+            $parsed = is_string($document) ? $parser->parseFile($document) : $parser->parse($document);
+            $this->addDocument($specification, $parsed);
+            $this->documents[] = $parsed;
         });
     }
 
@@ -363,9 +373,9 @@ class Builder
      * ]);
      * ```
      *
-     * Each plugin is handed the builder's `Builder\Hooks`, so it adds to the resolver, augmenters,
-     * mergers, attribute factory and specification but cannot set a service such as the component
-     * namer. Runs when called; a second call runs its plugins after the first call's.
+     * Each plugin is handed the builder's `Builder\Hooks`, so it adds to what the builder holds but
+     * cannot replace one of its services. Runs when called; a second call runs its plugins after
+     * the first call's.
      *
      * An invalid entry is skipped and logged as an error. A plugin throwing from `configure()` stops
      * the call: the builder holds whatever the plugin added before it threw, and is not fit to build.
@@ -373,7 +383,7 @@ class Builder
      * A plugin implementing `LoggerAwareInterface` is given the builder's logger before `configure()`.
      * What it logs there is part of the next build's result.
      *
-     * @param array<array-key, string|PluginInterface|array<string, mixed>> $plugins
+     * @param array<array-key, string|PluginInterface|array<array-key, mixed>> $plugins
      */
     public function withPlugins(array $plugins): static
     {
@@ -387,10 +397,6 @@ class Builder
 
                 if (!is_array($config)) {
                     throw new OpenApiException(sprintf('Plugin "%s" has settings that are not an array, %s given', $plugin::class, get_debug_type($config)));
-                }
-
-                if (array_filter(array_keys($config), is_int(...)) !== []) {
-                    throw new OpenApiException(sprintf('Plugin "%s" has settings that are not keyed by name', $plugin::class));
                 }
             } catch (OpenApiException $openApiException) {
                 $this->getLogger()->error($openApiException->getMessage() . ', skipped');
@@ -496,10 +502,17 @@ class Builder
      */
     public function build(): Result
     {
-        return match ($this->mode) {
-            Mode::CLASSIC => $this->doBuildClassic(),
-            default => $this->doBuildSpec($this->mode === Mode::HYBRID),
-        };
+        try {
+            return match ($this->mode) {
+                Mode::CLASSIC => $this->doBuildClassic(),
+                default => $this->doBuildSpec($this->mode === Mode::HYBRID),
+            };
+        } catch (\Throwable $throwable) {
+            // a failed build's messages, already passed on, are neither returned nor repeated by the next
+            $this->getLogger()->drain();
+
+            throw $throwable;
+        }
     }
 
     /**
@@ -530,8 +543,8 @@ class Builder
     /**
      * Hands the builder's services to each member of a list that implements the matching aware interface.
      *
-     * That covers the built-in members and those added through `withAugmenters()`,
-     * `withResolver()` or `withMergers()`.
+     * That covers the built-in members and those added through `withTranslators()`,
+     * `withAugmenters()`, `withResolver()` or `withMergers()`.
      *
      * @template T
      *
@@ -558,7 +571,8 @@ class Builder
     /**
      * The type resolver set with `setTypeResolver()`, or a default.
      *
-     * It is handed to each augmenter, resolver and merger implementing `TypeResolverAwareInterface`.
+     * It is handed to the `Resolver` and to whatever else the build runs that implements
+     * `TypeResolverAwareInterface`.
      */
     protected function getTypeResolver(): Type\TypeResolver
     {
@@ -634,6 +648,10 @@ class Builder
     {
         $attributeFactory = $this->getAttributeFactory();
         $attributeFactory->setLogger($this->getLogger());
+        // a type resolver reports from wherever it is read, a translator included
+        $this->getTypeResolver()->setLogger($this->getLogger());
+        // the translators run first, during collection
+        $this->shareServices($attributeFactory->getTranslators(), $attributeFactory);
         $assembler = new Assembler($this->createSpecification(), $attributeFactory);
 
         $sourceScanner = new SourceScanner($this->getLogger());
@@ -660,41 +678,41 @@ class Builder
             if ($reflector instanceof \ReflectionClass) {
                 $this->collectSafely($assembler, $reflector);
             } else {
-                $this->getLogger()->error(sprintf(
-                    'Source "%s" is a %s, only ReflectionClass sources are read, skipped',
-                    match (true) {
-                        $reflector instanceof \ReflectionMethod, $reflector instanceof \ReflectionProperty => $reflector->class . '::' . $reflector->getName(),
-                        method_exists($reflector, 'getName') => $reflector->getName(),
-                        default => '',
-                    },
-                    $reflector::class,
-                ));
+                $this->getLogger()->error('{source} is given as a source, only ReflectionClass sources are read, skipped', ['source' => $reflector]);
             }
         }
 
         $specification = $assembler->getSpecification();
 
+        $this->documents = [];
         foreach ($this->specificationHooks as $hook) {
             $hook($specification);
         }
+        $this->orderDocumentEntries($specification);
 
         // every producer has run and nothing has read a component name yet; the resolver's
         // index is the first reader
         Specification\ComponentName::normalise($specification, deprecate: true);
 
-        // a type resolver reports from wherever it is read
-        $this->getTypeResolver()->setLogger($this->getLogger());
-        // before the resolvers, the first to run
+        // before the resolvers, the first to run after collection
         $this->getResolver()->withResolvers(fn (Utils\TypedList $resolvers) => $this->shareServices($resolvers, $attributeFactory));
         $this->shareServices($this->getAugmenters(), $attributeFactory);
         $this->shareServices($this->getMergers(), $attributeFactory);
 
         $this->getResolver()->setLogger($this->getLogger());
+        $this->getResolver()->setTypeResolver($this->getTypeResolver());
         $this->getResolver()->resolve($assembler);
-
         if ($hybrid) {
             $this->doHybridAssemble($specification);
             Specification\ComponentName::normalise($specification, deprecate: false);
+        } else {
+            // in hybrid, a classic attribute may reference or extend the class, which is not known here
+            $this->getResolver()->reportUnattached($assembler);
+        }
+
+        // the later document first, so that it fills what an earlier one would
+        foreach (array_reverse($this->documents) as $document) {
+            $this->addDocumentRoot($specification, $document);
         }
 
         $this->getAugmenters()->setLogger($this->getLogger());
@@ -716,22 +734,51 @@ class Builder
     }
 
     /**
-     * Add a parsed document to the assembled specification, the attributes winning.
+     * Add a parsed document's lists to the assembled specification.
      *
-     * The document's root fields fill only what the attributes left unset. Its lists go first,
-     * so a merger that keeps the later of two entries keeps the attribute's.
+     * Where each one goes is settled once every hook has run, by `orderDocumentEntries()`.
      */
     protected function addDocument(Specification $specification, Specification $document): void
+    {
+        foreach (self::DOCUMENT_LISTS as $list) {
+            $specification->{$list} = [...$document->{$list}, ...$specification->{$list}];
+        }
+    }
+
+    /**
+     * Put the entries of the documents read in this build before everything else, in document order.
+     *
+     * A merger that keeps the later of two entries then keeps an attribute's over any document's,
+     * and a later document's over an earlier one's, whatever order the hooks left the lists in.
+     */
+    protected function orderDocumentEntries(Specification $specification): void
+    {
+        $owner = [];
+        foreach ($this->documents as $index => $document) {
+            foreach (self::DOCUMENT_LISTS as $list) {
+                foreach ($document->{$list} as $entry) {
+                    $owner[spl_object_id($entry)] = $index;
+                }
+            }
+        }
+
+        foreach (self::DOCUMENT_LISTS as $list) {
+            $specification->{$list} = $this->documentEntriesFirst($specification->{$list}, $owner);
+        }
+    }
+
+    /**
+     * Add a parsed document's root fields to the specification, where nothing has set them yet.
+     *
+     * The extensions are merged, those already set winning on a name in both.
+     */
+    protected function addDocumentRoot(Specification $specification, Specification $document): void
     {
         $specification->openapi->security ??= $document->openapi->security;
         $specification->openapi->x = [...$document->openapi->x ?? [], ...$specification->openapi->x ?? []] ?: null;
         $specification->info ??= $document->info;
         $specification->servers = $specification->servers ?: $document->servers;
         $specification->externalDocs = $specification->externalDocs ?: $document->externalDocs;
-
-        foreach (['tags', 'pathItems', 'operations', 'schemas', 'responses', 'parameters', 'requestBodies', 'headers', 'securitySchemes', 'links', 'examples', 'mediaTypes', 'callbacks', 'attachables'] as $list) {
-            $specification->{$list} = [...$document->{$list}, ...$specification->{$list}];
-        }
     }
 
     /**
@@ -808,14 +855,12 @@ class Builder
             new Augmenter\Inheritance(),
             new Augmenter\OperationTags(),
             new Augmenter\ImpliedSchemas(),
-            new Augmenter\ComponentKeys(),
             new Augmenter\Names(),
             new Augmenter\Enums(),
             new Augmenter\Shortcuts(),
             new Augmenter\DefaultMediaType(),
             new Augmenter\SecurityRequirements(),
             new Augmenter\PathItems(),
-            new Augmenter\PathParameters(),
             new Augmenter\Types(),
             new Augmenter\Properties(),
             new Augmenter\Refs(),
@@ -825,7 +870,6 @@ class Builder
             new Augmenter\Cleanup(),
             new Augmenter\MediaTypes(),
             new Augmenter\Docblocks(),
-            new Augmenter\OperationIdTemplates(),
             new Augmenter\OperationIds(),
             new Augmenter\Tags(),
             new Augmenter\EnumDescriptions(),
@@ -844,5 +888,21 @@ class Builder
             new Merge\Tags(),
             new Merge\LastWins(),
         ];
+    }
+
+    /**
+     * @template T of object
+     *
+     * @param list<T>         $entries
+     * @param array<int, int> $owner   the index of the document holding an entry, by object id
+     *
+     * @return list<T>
+     */
+    private function documentEntriesFirst(array $entries, array $owner): array
+    {
+        $fromDocuments = array_values(array_filter($entries, static fn (object $entry): bool => isset($owner[spl_object_id($entry)])));
+        usort($fromDocuments, static fn (object $a, object $b): int => $owner[spl_object_id($a)] <=> $owner[spl_object_id($b)]);
+
+        return [...$fromDocuments, ...array_values(array_filter($entries, static fn (object $entry): bool => !isset($owner[spl_object_id($entry)])))];
     }
 }
